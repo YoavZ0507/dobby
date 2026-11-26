@@ -1,0 +1,10 @@
+pyproject.toml
+codepilot.egg-info/PKG-INFO
+codepilot.egg-info/SOURCES.txt
+codepilot.egg-info/dependency_links.txt
+codepilot.egg-info/entry_points.txt
+codepilot.egg-info/top_level.txt
+coding_assistant/__init__.py
+coding_assistant/cli.py
+coding_assistant/harness.py
+coding_assistant/workspace.py

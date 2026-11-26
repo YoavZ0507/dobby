@@ -1,0 +1,2 @@
+[console_scripts]
+codepilot = coding_assistant.cli:main

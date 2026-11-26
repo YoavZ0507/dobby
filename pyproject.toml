@@ -1,3 +1,15 @@
-# Milestone 1 packaging configuration will live here.
-# It will define the project metadata, runtime dependencies, and the
-# terminal command that starts coding_assistant.cli:main.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codepilot"
+version = "0.1.0"
+description = "A terminal coding assistant for editing and testing a project."
+requires-python = ">=3.10"
+
+[project.scripts]
+codepilot = "coding_assistant.cli:main"
+
+[tool.setuptools]
+packages = ["coding_assistant"]
