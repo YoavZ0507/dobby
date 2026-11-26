@@ -5,6 +5,7 @@
 - Use `uv run` for Python commands.
 - Preserve existing test coverage. Do not change tests to hide a bug.
 - Do not read `.env` or make live model API calls while developing or verifying changes. Use a stubbed model client for automated checks. The CLI still needs to support live model calls for the demo.
+- for each function rwigt a two lines docstring that explains what it does
 
 ## Project structure
 

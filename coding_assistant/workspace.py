@@ -1,6 +1,50 @@
-"""File and test operations for the selected workspace.
+"""File and test operations for the selected workspace."""
 
-In milestone 1 these tools will read an existing source file, write a
-complete source file, and run unit tests. File operations will resolve
-paths against the workspace and reject paths outside it.
-"""
+import subprocess
+import sys
+from pathlib import Path
+
+
+class Workspace:
+    def __init__(self, root: str | Path) -> None:
+        self._root = Path(root).expanduser().resolve()
+        if not self._root.is_dir():
+            raise NotADirectoryError(self._root)
+
+    def read_file(self, path: str | Path) -> str:
+        """Read a UTF-8 source file inside the workspace."""
+        return self._resolve_path(path).read_text(encoding="utf-8")
+
+    def write_file(
+        self, path: str | Path, content: str, *, overwrite: bool = False
+    ) -> None:
+        """Create a UTF-8 file, or explicitly allow full replacement."""
+        target = self._resolve_path(path)
+        mode = "w" if overwrite else "x"
+        with target.open(mode, encoding="utf-8", newline="") as file:
+            file.write(content)
+
+    def run_tests(self, path: str | Path) -> subprocess.CompletedProcess[str]:
+        """Run unittest on an existing Python file with the workspace as cwd.
+
+        The file executes with the permissions of the current process.
+        """
+        test_file = self._resolve_path(path)
+        if test_file.suffix != ".py" or not test_file.is_file():
+            raise ValueError("Test path must point to an existing Python file")
+
+        relative_path = test_file.relative_to(self._root).as_posix()
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", "-v", f"./{relative_path}"],
+            cwd=self._root,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    def _resolve_path(self, path: str | Path) -> Path:
+        target = (self._root / path).resolve()
+        if not target.is_relative_to(self._root):
+            raise ValueError(f"Path is outside the workspace ({path})")
+        return target

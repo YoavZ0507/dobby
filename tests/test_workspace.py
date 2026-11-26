@@ -1,0 +1,117 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from coding_assistant.workspace import Workspace
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.parent = Path(directory.name)
+        self.root = self.parent / "demo"
+        self.root.mkdir()
+        self.workspace = Workspace(self.root)
+
+    def test_read_file_returns_utf8_text(self) -> None:
+        (self.root / "demo.py").write_text("# קילומטר\n", encoding="utf-8")
+
+        self.assertEqual(self.workspace.read_file("demo.py"), "# קילומטר\n")
+
+    def test_read_file_reports_missing_file(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            self.workspace.read_file("missing.py")
+
+    def test_read_file_rejects_invalid_utf8(self) -> None:
+        (self.root / "demo.py").write_bytes(b"\xff")
+
+        with self.assertRaises(UnicodeDecodeError):
+            self.workspace.read_file("demo.py")
+
+    def test_write_file_creates_a_new_file(self) -> None:
+        self.workspace.write_file("demo.py", "# new file\n")
+
+        self.assertEqual(
+            (self.root / "demo.py").read_text(encoding="utf-8"), "# new file\n"
+        )
+
+    def test_write_file_refuses_existing_filename(self) -> None:
+        target = self.root / "demo.py"
+        target.write_bytes(b"# original contents\n")
+
+        with self.assertRaises(FileExistsError):
+            self.workspace.write_file("demo.py", "# attempted replacement\n")
+
+        self.assertEqual(target.read_bytes(), b"# original contents\n")
+
+    def test_write_file_allows_explicit_full_replacement(self) -> None:
+        target = self.root / "demo.py"
+        target.write_text("# original contents\n", encoding="utf-8")
+
+        self.workspace.write_file("demo.py", "# updated\n", overwrite=True)
+
+        self.assertEqual(target.read_text(encoding="utf-8"), "# updated\n")
+
+    def test_run_tests_reports_success_and_output(self) -> None:
+        (self.root / "demo.py").write_text(
+            "import unittest\n"
+            "from pathlib import Path\n"
+            "\n"
+            "class DemoTest(unittest.TestCase):\n"
+            "    def test_example(self):\n"
+            "        print('demo test ran')\n"
+            "        self.assertTrue(Path('demo.py').is_file())\n",
+            encoding="utf-8",
+        )
+
+        result = self.workspace.run_tests("demo.py")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("demo test ran", result.stdout)
+        self.assertIn("Ran 1 test", result.stderr)
+
+    def test_run_tests_reports_a_failed_assertion(self) -> None:
+        (self.root / "demo.py").write_text(
+            "import unittest\n"
+            "\n"
+            "class DemoTest(unittest.TestCase):\n"
+            "    def test_example(self):\n"
+            "        self.assertEqual(1, 2)\n",
+            encoding="utf-8",
+        )
+
+        result = self.workspace.run_tests("demo.py")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("AssertionError", result.stderr)
+
+    def test_run_tests_reports_malformed_python(self) -> None:
+        (self.root / "demo.py").write_text("def invalid(\n", encoding="utf-8")
+
+        result = self.workspace.run_tests("demo.py")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SyntaxError", result.stderr)
+
+    def test_run_tests_rejects_non_python_files(self) -> None:
+        (self.root / "demo.txt").write_text("Some text\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "existing Python file"):
+            self.workspace.run_tests("demo.txt")
+
+    def test_tools_reject_paths_outside_the_workspace(self) -> None:
+        outside = self.parent / "outside.py"
+        outside.write_bytes(b"# outside the workspace\n")
+        (self.root / "external.py").symlink_to(outside)
+
+        for path in ("../outside.py", str(outside), "external.py"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "outside the workspace"):
+                    self.workspace.read_file(path)
+                with self.assertRaisesRegex(ValueError, "outside the workspace"):
+                    self.workspace.write_file(path, "# attempted replacement\n", overwrite=True)
+                with self.assertRaisesRegex(ValueError, "outside the workspace"):
+                    self.workspace.run_tests(path)
+
+        self.assertEqual(outside.read_bytes(), b"# outside the workspace\n")
