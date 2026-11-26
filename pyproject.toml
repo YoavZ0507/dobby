@@ -1,0 +1,3 @@
+# Milestone 1 packaging configuration will live here.
+# It will define the project metadata, runtime dependencies, and the
+# terminal command that starts coding_assistant.cli:main.
