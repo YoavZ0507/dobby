@@ -12,7 +12,7 @@ The CLI currently accepts these inputs. The proposed rules are pending decisions
 
 ## Inputs already rejected
 
-Each case below is covered by an automated test. The CLI prints an error, exits with code `2`, and produces no request preview.
+Each case below is covered by an automated test. The CLI prints an error and exits with code `2` before making a model request.
 
 | Input | Error |
 | --- | --- |

@@ -1,12 +1,16 @@
+import json
+import os
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from coding_assistant.cli import main
+from coding_assistant.harness import HarnessResult
 
 
 class CliFormatTests(unittest.TestCase):
@@ -26,7 +30,7 @@ class CliFormatTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn(expected_error, stderr.getvalue())
 
-    def assert_preview(
+    def assert_request(
         self,
         arguments: list[str],
         *,
@@ -34,19 +38,29 @@ class CliFormatTests(unittest.TestCase):
         workspace: Path,
         prompt: str,
     ) -> None:
+        """Capture the harness request built from accepted CLI arguments.
+        Verify that the model, workspace and prompt passed through unchanged.
+        """
         stdout = StringIO()
-        with patch.object(sys, "argv", ["codepilot", *arguments]), redirect_stdout(stdout):
-            main()
+        with (
+            patch.object(sys, "argv", ["codepilot", *arguments]),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+            patch("coding_assistant.cli.Workspace") as make_workspace,
+            patch("coding_assistant.cli.OpenRouterClient") as make_client,
+            patch(
+                "coding_assistant.cli.run_harness",
+                return_value=HarnessResult("Request completed.", ()),
+            ) as run,
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(main(), 0)
 
-        self.assertEqual(
-            stdout.getvalue().splitlines(),
-            [
-                "Request preview (harness pending)",
-                f"Model: {model}",
-                f"Workspace: {workspace.resolve()}",
-                f"Prompt: {prompt}",
-            ],
+        make_workspace.assert_called_once_with(workspace.resolve())
+        make_client.assert_called_once_with("test-key")
+        run.assert_called_once_with(
+            make_workspace.return_value, model, prompt, make_client.return_value
         )
+        self.assertEqual(stdout.getvalue(), "Request completed.\n")
 
     def test_rejects_missing_model(self) -> None:
         self.assert_usage_error(["Create a converter"], "required: --model")
@@ -102,7 +116,7 @@ class CliFormatTests(unittest.TestCase):
             ["--model", "test-model", "Create", "a", "converter"],
             "unrecognized arguments: a converter",
         )
-        self.assert_preview(
+        self.assert_request(
             ["--model", "test-model", "Create a converter"],
             model="test-model",
             workspace=Path.cwd(),
@@ -113,15 +127,21 @@ class CliFormatTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             workspace = Path(directory) / "workspace with spaces"
             workspace.mkdir()
-            self.assert_preview(
-                ["--model", "test-model", "--workspace", str(workspace), "Create a converter"],
+            self.assert_request(
+                [
+                    "--model",
+                    "test-model",
+                    "--workspace",
+                    str(workspace),
+                    "Create a converter",
+                ],
                 model="test-model",
                 workspace=workspace,
                 prompt="Create a converter",
             )
 
     def test_accepts_dash_prefixed_prompt_after_separator(self) -> None:
-        self.assert_preview(
+        self.assert_request(
             ["--model", "test-model", "--", "-Add a converter"],
             model="test-model",
             workspace=Path.cwd(),
@@ -129,7 +149,7 @@ class CliFormatTests(unittest.TestCase):
         )
 
     def test_empty_workspace_uses_current_directory(self) -> None:
-        self.assert_preview(
+        self.assert_request(
             ["--model", "test-model", "--workspace", "", "Create a converter"],
             model="test-model",
             workspace=Path.cwd(),
@@ -137,7 +157,7 @@ class CliFormatTests(unittest.TestCase):
         )
 
     def test_repeated_model_flag_uses_last_value(self) -> None:
-        self.assert_preview(
+        self.assert_request(
             ["--model", "first-model", "--model", "second-model", "Create a converter"],
             model="second-model",
             workspace=Path.cwd(),
@@ -145,9 +165,140 @@ class CliFormatTests(unittest.TestCase):
         )
 
     def test_accepts_abbreviated_model_flag(self) -> None:
-        self.assert_preview(
+        self.assert_request(
             ["--mod", "test-model", "Create a converter"],
             model="test-model",
             workspace=Path.cwd(),
             prompt="Create a converter",
         )
+
+
+class CliWorkflowTests(unittest.TestCase):
+    def test_missing_api_key_stops_before_the_model_request(self) -> None:
+        """Run a valid command without the API key.
+        Confirm it exits with a credential error before contacting OpenRouter.
+        """
+        stderr = StringIO()
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["codepilot", "--model", "test-model", "Create a converter"],
+            ),
+            patch.dict(os.environ, {}, clear=True),
+            patch("coding_assistant.openrouter_client.urlopen") as send,
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as error,
+        ):
+            main()
+
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("set OPENROUTER_API_KEY", stderr.getvalue())
+        send.assert_not_called()
+
+    def test_openrouter_error_becomes_a_cli_error(self) -> None:
+        """Return a rejected request from the mocked HTTP transport.
+        Check that the CLI reports the API error and exits with status one.
+        """
+        stderr = StringIO()
+        rejection = HTTPError(
+            "https://openrouter.ai", 401, "unauthorized", {}, BytesIO()
+        )
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["codepilot", "--model", "test-model", "Create a converter"],
+            ),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+            patch("coding_assistant.openrouter_client.urlopen", side_effect=rejection),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as error,
+        ):
+            main()
+
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("HTTP 401", stderr.getvalue())
+
+    def test_cli_creates_converter_and_reports_test_status(self) -> None:
+        """Run the CLI against mocked model replies in a fresh workspace.
+        Confirm file creation, test output, exit status and credential isolation.
+        """
+        source = """import os
+import unittest
+
+def km_to_miles(km):
+    return km / 1.609344
+
+class ConverterTests(unittest.TestCase):
+    def test_conversion(self):
+        self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+        self.assertAlmostEqual(km_to_miles(1.609344), EXPECTED)
+"""
+        for expected, status in ((1, 0), (2, 1)):
+            with self.subTest(status=status), TemporaryDirectory() as directory:
+                contents = source.replace("EXPECTED", str(expected))
+                responses = (
+                    self.tool_response(
+                        "write_file", {"path": "converter.py", "content": contents}
+                    ),
+                    self.tool_response("run_tests", {"path": "converter.py"}),
+                    self.completion(content="Created the converter."),
+                )
+                stdout = StringIO()
+                argv = [
+                    "codepilot",
+                    "--model",
+                    "test-model",
+                    "--workspace",
+                    directory,
+                    "Create a kilometers-to-miles converter.",
+                ]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                    patch(
+                        "coding_assistant.openrouter_client.urlopen",
+                        side_effect=responses,
+                    ) as send,
+                    redirect_stdout(stdout),
+                ):
+                    self.assertEqual(main(), status)
+
+                target = Path(directory) / "converter.py"
+                self.assertEqual(list(Path(directory).iterdir()), [target])
+                self.assertEqual(target.read_text(encoding="utf-8"), contents)
+                self.assertEqual(send.call_count, 3)
+                initial_request = send.call_args_list[0].args[0]
+                self.assertEqual(
+                    initial_request.get_header("Authorization"), "Bearer test-key"
+                )
+                final_request = json.loads(send.call_args.args[0].data)
+                test_result = json.loads(final_request["messages"][-1]["content"])
+                self.assertEqual(test_result["returncode"], status)
+                output = stdout.getvalue()
+                self.assertIn("Created the converter.", output)
+                self.assertIn(f"Unit test run 1 (exit code {status})", output)
+                self.assertIn("Ran 1 test", output)
+                if status:
+                    self.assertIn("AssertionError: 1.0 != 2", output)
+                else:
+                    self.assertIn("OK", output)
+
+    def tool_response(self, name: str, arguments: dict[str, str]) -> BytesIO:
+        """Build an OpenRouter reply requesting one workspace tool.
+        Use the tool name to give each fixture call a distinct ID.
+        """
+        call = {
+            "id": f"call-{name}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        return self.completion(content=None, tool_calls=[call])
+
+    def completion(self, **message: object) -> BytesIO:
+        """Encode a mock OpenRouter assistant message.
+        Return an in-memory HTTP response body.
+        """
+        payload = {"choices": [{"message": {"role": "assistant", **message}}]}
+        return BytesIO(json.dumps(payload).encode("utf-8"))

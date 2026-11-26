@@ -1,5 +1,6 @@
 """File and test operations for the selected workspace."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -48,9 +49,12 @@ class Workspace:
             raise ValueError("Test path must point to an existing Python file")
 
         relative_path = test_file.relative_to(self._root).as_posix()
+        environment = os.environ.copy()
+        environment.pop("OPENROUTER_API_KEY", None)
         return subprocess.run(
             [sys.executable, "-B", "-c", _UNITTEST_RUNNER, f"./{relative_path}"],
             cwd=self._root,
+            env=environment,
             capture_output=True,
             text=True,
             check=False,
