@@ -83,6 +83,7 @@ class Message:
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
+    reasoning_details: tuple[dict[str, object], ...] = ()
 
 
 ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], Message]
