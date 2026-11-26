@@ -1,0 +1,175 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from coding_assistant.harness import Message, ToolCall, ToolDefinition, run_harness
+from coding_assistant.workspace import Workspace
+
+DEMO_SOURCE = """import unittest
+
+def km_to_miles(km):
+    return km / 1.609344
+
+class ConverterTests(unittest.TestCase):
+    def test_km_to_miles(self):
+        self.assertEqual(km_to_miles(1.609344), 1)
+"""
+
+
+class ScriptedModel:
+    def __init__(self, *replies: Message) -> None:
+        """Set up a sequence of canned model replies.
+        Keep a record of the requests for test assertions.
+        """
+        self.replies = iter(replies)
+        self.requests: list[
+            tuple[str, tuple[Message, ...], tuple[ToolDefinition, ...]]
+        ] = []
+
+    def __call__(
+        self,
+        model_id: str,
+        messages: tuple[Message, ...],
+        tools: tuple[ToolDefinition, ...],
+    ) -> Message:
+        """Record the model ID, conversation and tools.
+        Return the next reply in the script.
+        """
+        self.requests.append((model_id, messages, tools))
+        return next(self.replies)
+
+
+class HarnessTests(unittest.TestCase):
+    def setUp(self) -> None:
+        """Create an empty temporary workspace.
+        Schedule cleanup after the test finishes.
+        """
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.workspace = Workspace(self.root)
+
+    def test_create_file_and_return_test_results(self) -> None:
+        """Drive file creation and a test run through the model loop.
+        Check that the model and harness caller each receive the appropriate results.
+        """
+        write = ToolCall(
+            "call-write", "write_file", {"path": "converter.py", "content": DEMO_SOURCE}
+        )
+        test = ToolCall("call-test", "run_tests", {"path": "converter.py"})
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(write,)),
+            Message("assistant", tool_calls=(test,)),
+            Message("assistant", "Created the converter and its tests passed."),
+        )
+        prompt = "Create a kilometers-to-miles converter."
+
+        result = run_harness(self.workspace, "test-model", prompt, model)
+
+        model_id, first_messages, tools = model.requests[0]
+        self.assertEqual(model_id, "test-model")
+        self.assertEqual(first_messages[-1], Message("user", prompt))
+        self.assertEqual(
+            {tool["name"] for tool in tools}, {"read_file", "write_file", "run_tests"}
+        )
+        write_reply = model.requests[1][1][-1]
+        self.assertEqual(write_reply.tool_call_id, "call-write")
+        self.assertEqual(
+            json.loads(write_reply.content), {"path": "converter.py", "written": True}
+        )
+        test_reply = model.requests[2][1][-1]
+        self.assertEqual(test_reply.tool_call_id, "call-test")
+        self.assertEqual(json.loads(test_reply.content)["returncode"], 0)
+        self.assertEqual(result.response, "Created the converter and its tests passed.")
+        self.assertEqual(len(result.test_runs), 1)
+        self.assertIn("Ran 1 test", result.test_runs[0].stderr)
+        self.assertEqual(list(self.root.iterdir()), [self.root / "converter.py"])
+        self.assertEqual(self.workspace.read_file("converter.py"), DEMO_SOURCE)
+
+    def test_follow_up_reads_and_replaces_the_full_file(self) -> None:
+        """Simulate a request to extend an existing converter.
+        Verify that the model sees the original file and can explicitly replace it.
+        """
+        self.workspace.write_file("converter.py", DEMO_SOURCE)
+        updated = (
+            DEMO_SOURCE + "\ndef miles_to_km(miles):\n    return miles * 1.609344\n"
+        )
+        read = ToolCall("call-read", "read_file", {"path": "converter.py"})
+        write = ToolCall(
+            "call-update",
+            "write_file",
+            {"path": "converter.py", "content": updated, "overwrite": True},
+        )
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(read,)),
+            Message("assistant", tool_calls=(write,)),
+            Message("assistant", "Added the reverse conversion."),
+        )
+
+        run_harness(
+            self.workspace, "test-model", "Add miles-to-kilometers conversion.", model
+        )
+
+        read_reply = model.requests[1][1][-1]
+        self.assertEqual(read_reply.tool_call_id, "call-read")
+        self.assertEqual(json.loads(read_reply.content), {"content": DEMO_SOURCE})
+        self.assertEqual(self.workspace.read_file("converter.py"), updated)
+
+    def test_tool_errors_are_returned_without_overwriting_the_file(self) -> None:
+        """Submit an unknown tool and two invalid attempts to overwrite a file.
+        Check that each tool error reaches the model and the original file survives.
+        """
+        self.workspace.write_file("converter.py", DEMO_SOURCE)
+        calls = (
+            ToolCall("unknown", "delete_file", {"path": "converter.py"}),
+            ToolCall(
+                "wrong-type",
+                "write_file",
+                {"path": "converter.py", "content": "", "overwrite": "false"},
+            ),
+            ToolCall(
+                "duplicate", "write_file", {"path": "converter.py", "content": ""}
+            ),
+        )
+        model = ScriptedModel(
+            Message("assistant", tool_calls=calls),
+            Message("assistant", "The file did not change."),
+        )
+
+        run_harness(self.workspace, "test-model", "Create a converter.", model)
+
+        tool_replies = model.requests[1][1][-3:]
+        self.assertEqual(
+            [reply.tool_call_id for reply in tool_replies], [call.id for call in calls]
+        )
+        errors = [json.loads(reply.content)["error"] for reply in tool_replies]
+        self.assertIn("Unknown tool", errors[0])
+        self.assertIn("overwrite must be a boolean", errors[1])
+        self.assertIn("converter.py", errors[2])
+        self.assertEqual(self.workspace.read_file("converter.py"), DEMO_SOURCE)
+
+    def test_rejects_blank_final_reply(self) -> None:
+        """Simulate empty and whitespace-only final replies.
+        Check that neither reply completes the run successfully.
+        """
+        for content in ("", " \n\t"):
+            with self.subTest(content=content):
+                model = ScriptedModel(Message("assistant", content))
+
+                with self.assertRaisesRegex(RuntimeError, "empty final reply"):
+                    run_harness(self.workspace, "test-model", "Create a converter.", model)
+
+    def test_model_turn_limit(self) -> None:
+        """Stop a run when the model keeps requesting tools.
+        Check that the harness makes no request beyond the configured limit.
+        """
+        call = ToolCall("call-read", "read_file", {"path": "missing.py"})
+        model = ScriptedModel(Message("assistant", tool_calls=(call,)))
+
+        with self.assertRaisesRegex(RuntimeError, "within 1 turns"):
+            run_harness(
+                self.workspace, "test-model", "Create a converter.", model, max_turns=1
+            )
+
+        self.assertEqual(len(model.requests), 1)

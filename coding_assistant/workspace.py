@@ -4,6 +4,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+_UNITTEST_RUNNER = """\
+import io
+import sys
+import unittest
+
+output = io.StringIO()
+runner = unittest.TextTestRunner(stream=output, verbosity=2)
+result = unittest.main(module=None, testRunner=runner, exit=False).result
+if result.testsRun == 0 and result.wasSuccessful():
+    sys.exit("No unit tests ran.")
+
+sys.stderr.write(output.getvalue())
+sys.exit(0 if result.wasSuccessful() else 1)
+"""
+
 
 class Workspace:
     def __init__(self, root: str | Path) -> None:
@@ -26,8 +41,7 @@ class Workspace:
 
     def run_tests(self, path: str | Path) -> subprocess.CompletedProcess[str]:
         """Run unittest on an existing Python file with the workspace as cwd.
-
-        The file executes with the permissions of the current process.
+        Treat zero tests as failure. The file runs with the caller's permissions.
         """
         test_file = self._resolve_path(path)
         if test_file.suffix != ".py" or not test_file.is_file():
@@ -35,7 +49,7 @@ class Workspace:
 
         relative_path = test_file.relative_to(self._root).as_posix()
         return subprocess.run(
-            [sys.executable, "-B", "-m", "unittest", "-v", f"./{relative_path}"],
+            [sys.executable, "-B", "-c", _UNITTEST_RUNNER, f"./{relative_path}"],
             cwd=self._root,
             capture_output=True,
             text=True,

@@ -86,6 +86,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("AssertionError", result.stderr)
 
+    def test_run_tests_reports_zero_tests_as_failure(self) -> None:
+        """Run a valid Python file that defines no unit tests.
+        Check that the runner reports why the command failed.
+        """
+        (self.root / "demo.py").write_text("value = 42\n", encoding="utf-8")
+
+        result = self.workspace.run_tests("demo.py")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), "No unit tests ran.")
+
     def test_run_tests_reports_malformed_python(self) -> None:
         (self.root / "demo.py").write_text("def invalid(\n", encoding="utf-8")
 
