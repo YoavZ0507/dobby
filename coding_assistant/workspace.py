@@ -28,8 +28,20 @@ class Workspace:
             raise NotADirectoryError(self._root)
 
     def read_file(self, path: str | Path) -> str:
-        """Read a UTF-8 source file inside the workspace."""
-        return self._resolve_path(path).read_text(encoding="utf-8")
+        """Read UTF-8 text from a file inside the workspace.
+        Normalize line endings to match Python text-mode reads.
+        """
+        _, _, text = self.read_file_version(path)
+        return text
+
+    def read_file_version(self, path: str | Path) -> tuple[Path, bytes, str]:
+        """Read a workspace file once and keep its original bytes.
+        Return the resolved path, exact bytes, and text from that same read.
+        """
+        target = self._resolve_path(path)
+        content = target.read_bytes()
+        text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        return target, content, text
 
     def write_file(
         self, path: str | Path, content: str, *, overwrite: bool = False

@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from typing import Literal, TypedDict, cast
 
@@ -108,6 +109,7 @@ def run_harness(
     """
     messages = [Message("system", SYSTEM_PROMPT), Message("user", prompt)]
     test_runs: list[CompletedProcess[str]] = []
+    file_versions: dict[Path, bytes] = {}
 
     for _ in range(max_turns):
         reply = model_client(model_id, tuple(messages), TOOLS)
@@ -119,7 +121,7 @@ def run_harness(
         messages.append(reply)
         for call in reply.tool_calls:
             try:
-                result = _run_tool(workspace, call, test_runs)
+                result = _run_tool(workspace, call, test_runs, file_versions)
             except (
                 OSError,
                 ValueError,
@@ -134,7 +136,10 @@ def run_harness(
 
 
 def _run_tool(
-    workspace: Workspace, call: ToolCall, test_runs: list[CompletedProcess[str]]
+    workspace: Workspace,
+    call: ToolCall,
+    test_runs: list[CompletedProcess[str]],
+    file_versions: dict[Path, bytes],
 ) -> dict[str, object]:
     """Validate a model request against the advertised tool schema.
     Dispatch the requested workspace operation and prepare its result.
@@ -159,7 +164,9 @@ def _run_tool(
 
     path = cast(str, call.arguments["path"])
     if call.name == "read_file":
-        return {"content": workspace.read_file(path)}
+        target, content, text = workspace.read_file_version(path)
+        file_versions[target] = content
+        return {"content": text}
     if call.name == "write_file":
         content = cast(str, call.arguments["content"])
         overwrite = cast(bool, call.arguments.get("overwrite", False))

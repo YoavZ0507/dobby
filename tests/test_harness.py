@@ -3,7 +3,13 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from coding_assistant.harness import Message, ToolCall, ToolDefinition, run_harness
+from coding_assistant.harness import (
+    Message,
+    ToolCall,
+    ToolDefinition,
+    _run_tool,
+    run_harness,
+)
 from coding_assistant.workspace import Workspace
 
 DEMO_SOURCE = """import unittest
@@ -116,6 +122,64 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(json.loads(read_reply.content), {"content": DEMO_SOURCE})
         self.assertEqual(self.workspace.read_file("converter.py"), updated)
 
+    def test_read_tracks_the_exact_bytes_of_the_target_file(self) -> None:
+        """Read a file and save its original bytes alongside the model's text.
+        Check that only changes to the target differ from its saved version.
+        """
+        target = (self.root / "converter.py").resolve()
+        original = b"# converter\r\n"
+        target.write_bytes(original)
+        file_versions: dict[Path, bytes] = {}
+        read = ToolCall("call-read", "read_file", {"path": "converter.py"})
+
+        self.assertEqual(
+            _run_tool(self.workspace, read, [], file_versions),
+            {"content": "# converter\n"},
+        )
+        self.assertEqual(file_versions, {target: original})
+
+        (self.root / "other.py").write_bytes(b"# unrelated change\n")
+        self.assertEqual(file_versions[target], target.read_bytes())
+
+        target.write_bytes(b"# converter\n")
+        self.assertNotEqual(file_versions[target], target.read_bytes())
+        self.assertEqual(file_versions[target], original)
+
+    def test_reread_updates_the_version_for_the_same_resolved_path(self) -> None:
+        """Read a file again after it has changed on disk.
+        Check that relative and absolute paths refer to the same saved version.
+        """
+        target = (self.root / "converter.py").resolve()
+        target.write_bytes(b"first\n")
+        file_versions: dict[Path, bytes] = {}
+        read = ToolCall("call-read", "read_file", {"path": "converter.py"})
+        _run_tool(self.workspace, read, [], file_versions)
+
+        target.write_bytes(b"second\n")
+        reread = ToolCall("call-reread", "read_file", {"path": str(target)})
+
+        self.assertEqual(
+            _run_tool(self.workspace, reread, [], file_versions),
+            {"content": "second\n"},
+        )
+        self.assertEqual(file_versions, {target: b"second\n"})
+
+    def test_failed_read_preserves_the_last_successful_version(self) -> None:
+        """Try to reread a file whose new bytes cannot be decoded as UTF-8.
+        Check that the original version remains available for comparison.
+        """
+        target = (self.root / "converter.py").resolve()
+        target.write_bytes(b"valid\n")
+        file_versions: dict[Path, bytes] = {}
+        read = ToolCall("call-read", "read_file", {"path": "converter.py"})
+        _run_tool(self.workspace, read, [], file_versions)
+
+        target.write_bytes(b"\xff")
+        with self.assertRaises(UnicodeDecodeError):
+            _run_tool(self.workspace, read, [], file_versions)
+
+        self.assertEqual(file_versions, {target: b"valid\n"})
+
     def test_tool_errors_are_returned_without_overwriting_the_file(self) -> None:
         """Submit an unknown tool and two invalid attempts to overwrite a file.
         Check that each tool error reaches the model and the original file survives.
@@ -158,7 +222,9 @@ class HarnessTests(unittest.TestCase):
                 model = ScriptedModel(Message("assistant", content))
 
                 with self.assertRaisesRegex(RuntimeError, "empty final reply"):
-                    run_harness(self.workspace, "test-model", "Create a converter.", model)
+                    run_harness(
+                        self.workspace, "test-model", "Create a converter.", model
+                    )
 
     def test_model_turn_limit(self) -> None:
         """Stop a run when the model keeps requesting tools.
