@@ -58,7 +58,11 @@ class CliFormatTests(unittest.TestCase):
         make_workspace.assert_called_once_with(workspace.resolve())
         make_client.assert_called_once_with("test-key")
         run.assert_called_once_with(
-            make_workspace.return_value, model, prompt, make_client.return_value
+            make_workspace.return_value,
+            model,
+            prompt,
+            make_client.return_value,
+            on_diff_preview=None,
         )
         self.assertEqual(stdout.getvalue(), "Request completed.\n")
 
@@ -284,6 +288,61 @@ class ConverterTests(unittest.TestCase):
                     self.assertIn("AssertionError: 1.0 != 2", output)
                 else:
                     self.assertIn("OK", output)
+
+    def test_cli_displays_proposed_diff_before_the_final_response(self) -> None:
+        """Run diff preview mode using a mocked model and a real workspace.
+        Check that the CLI prints the approved format and preserves the file.
+        """
+        original = b"KM_TO_MI = 0.621371\n"
+        diff = (
+            "--- a/converter.py\n"
+            "+++ b/converter.py\n"
+            "@@ -1 +1 @@\n"
+            "-KM_TO_MI = 0.621371\n"
+            "+KM_TO_MI = 1 / 1.609344"
+        )
+        preview = f"Proposed changes for converter.py\n{diff}\n"
+        stdout = StringIO()
+
+        def responses():
+            """Return read and preview requests before the final summary.
+            Verify that the preview is visible when the model receives the result.
+            """
+            yield self.tool_response("read_file", {"path": "converter.py"})
+            yield self.tool_response(
+                "propose_diff", {"path": "converter.py", "diff": diff}
+            )
+            self.assertEqual(stdout.getvalue(), preview)
+            yield self.completion(content="Proposed a more precise conversion.")
+
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "converter.py"
+            target.write_bytes(original)
+            argv = [
+                "codepilot",
+                "--model",
+                "test-model",
+                "--workspace",
+                directory,
+                "--edit-mode",
+                "diff",
+                "Correct the conversion factor.",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch(
+                    "coding_assistant.openrouter_client.urlopen",
+                    side_effect=responses(),
+                ),
+                redirect_stdout(stdout),
+            ):
+                self.assertEqual(main(), 0)
+            self.assertEqual(target.read_bytes(), original)
+
+        self.assertEqual(
+            stdout.getvalue(), preview + "Proposed a more precise conversion.\n"
+        )
 
     def tool_response(self, name: str, arguments: dict[str, str]) -> BytesIO:
         """Build an OpenRouter reply requesting one workspace tool.

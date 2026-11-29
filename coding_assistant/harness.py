@@ -1,4 +1,4 @@
-"""Model requests and workspace tool dispatch for milestone 1."""
+"""Model requests and workspace tool dispatch."""
 
 import json
 from collections.abc import Callable, Mapping
@@ -23,17 +23,19 @@ class ToolDefinition(TypedDict):
     parameters: ToolParameters
 
 
-TOOLS: tuple[ToolDefinition, ...] = (
-    {
-        "name": "read_file",
-        "description": "Read an existing UTF-8 file in the workspace.",
-        "parameters": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
-            "additionalProperties": False,
-        },
+READ_FILE_TOOL: ToolDefinition = {
+    "name": "read_file",
+    "description": "Read an existing UTF-8 file in the workspace.",
+    "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
     },
+}
+
+TOOLS: tuple[ToolDefinition, ...] = (
+    READ_FILE_TOOL,
     {
         "name": "write_file",
         "description": (
@@ -63,11 +65,32 @@ TOOLS: tuple[ToolDefinition, ...] = (
     },
 )
 
+DIFF_TOOLS: tuple[ToolDefinition, ...] = (
+    READ_FILE_TOOL,
+    {
+        "name": "propose_diff",
+        "description": "Preview a unified diff for one existing file in the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "diff": {"type": "string"}},
+            "required": ["path", "diff"],
+            "additionalProperties": False,
+        },
+    },
+)
+
 SYSTEM_PROMPT = (
     "Implement the developer's request in the selected workspace using the available tools. "
     "Keep the demo program and its unit tests in one runnable Python source file. "
     "For a requested edit, read the existing file and write the complete updated contents. "
     "Run the unit tests after writing and summarize the outcome."
+)
+
+DIFF_SYSTEM_PROMPT = (
+    "Read the file the developer wants to edit with read_file. "
+    "Send the requested changes as a unified diff in a propose_diff tool call. "
+    "Include the file headers and hunk context, without Markdown fences. "
+    "The tool only previews the proposal. Summarize what was proposed."
 )
 
 
@@ -88,6 +111,7 @@ class Message:
 
 
 ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], Message]
+DiffPreview = Callable[[str, str], None]
 
 
 @dataclass(frozen=True)
@@ -103,16 +127,19 @@ def run_harness(
     model_client: ModelClient,
     *,
     max_turns: int = 10,
+    on_diff_preview: DiffPreview | None = None,
 ) -> HarnessResult:
-    """Send a request to the selected model and run its tool calls.
+    """Run the model's tools, using preview mode when a receiver is supplied.
     Return the final answer and captured test runs within the turn limit.
     """
-    messages = [Message("system", SYSTEM_PROMPT), Message("user", prompt)]
+    tools = DIFF_TOOLS if on_diff_preview is not None else TOOLS
+    instructions = DIFF_SYSTEM_PROMPT if on_diff_preview is not None else SYSTEM_PROMPT
+    messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[CompletedProcess[str]] = []
     file_versions: dict[Path, bytes] = {}
 
     for _ in range(max_turns):
-        reply = model_client(model_id, tuple(messages), TOOLS)
+        reply = model_client(model_id, tuple(messages), tools)
         if not reply.tool_calls:
             if not reply.content.strip():
                 raise RuntimeError("Model returned an empty final reply")
@@ -121,7 +148,13 @@ def run_harness(
         messages.append(reply)
         for call in reply.tool_calls:
             try:
-                result = _run_tool(workspace, call, test_runs, file_versions)
+                result = _run_tool(
+                    workspace,
+                    call,
+                    test_runs,
+                    file_versions,
+                    on_diff_preview=on_diff_preview,
+                )
             except (
                 OSError,
                 ValueError,
@@ -140,11 +173,14 @@ def _run_tool(
     call: ToolCall,
     test_runs: list[CompletedProcess[str]],
     file_versions: dict[Path, bytes],
+    *,
+    on_diff_preview: DiffPreview | None = None,
 ) -> dict[str, object]:
     """Validate a model request against the advertised tool schema.
     Dispatch the requested workspace operation and prepare its result.
     """
-    definition = next((tool for tool in TOOLS if tool["name"] == call.name), None)
+    tools = DIFF_TOOLS if on_diff_preview is not None else TOOLS
+    definition = next((tool for tool in tools if tool["name"] == call.name), None)
     if definition is None:
         raise ValueError(f"Unknown tool ({call.name})")
 
@@ -167,6 +203,12 @@ def _run_tool(
         target, content, text = workspace.read_file_version(path)
         file_versions[target] = content
         return {"content": text}
+    if call.name == "propose_diff" and on_diff_preview is not None:
+        diff = cast(str, call.arguments["diff"])
+        if not path.strip() or not diff.strip():
+            raise ValueError("A diff proposal requires a non-empty path and diff")
+        on_diff_preview(path, diff)
+        return {"path": path, "previewed": True}
     if call.name == "write_file":
         content = cast(str, call.arguments["content"])
         overwrite = cast(bool, call.arguments.get("overwrite", False))

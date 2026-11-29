@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
 from coding_assistant.harness import (
     Message,
@@ -179,6 +180,91 @@ class HarnessTests(unittest.TestCase):
             _run_tool(self.workspace, read, [], file_versions)
 
         self.assertEqual(file_versions, {target: b"valid\n"})
+
+    def test_proposed_diff_reaches_preview_receiver_without_editing_file(self) -> None:
+        """Read a target and receive its proposed patch through the harness.
+        Verify that the receiver gets the original diff and the file stays intact.
+        """
+        target = self.root / "converter.py"
+        target.write_bytes(b"KM_TO_MI = 0.621371\n")
+        diff = (
+            "--- a/converter.py\n"
+            "+++ b/converter.py\n"
+            "@@ -1 +1 @@\n"
+            "-KM_TO_MI = 0.621371\n"
+            "+KM_TO_MI = 1 / 1.609344\n"
+        )
+        read = ToolCall("read", "read_file", {"path": "converter.py"})
+        propose = ToolCall(
+            "preview", "propose_diff", {"path": "converter.py", "diff": diff}
+        )
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(read,)),
+            Message("assistant", tool_calls=(propose,)),
+            Message("assistant", "Proposed a more precise conversion."),
+        )
+        preview = Mock()
+
+        run_harness(
+            self.workspace,
+            "test-model",
+            "Correct the factor.",
+            model,
+            on_diff_preview=preview,
+        )
+
+        self.assertEqual(
+            {tool["name"] for tool in model.requests[0][2]},
+            {"read_file", "propose_diff"},
+        )
+        self.assertEqual(
+            json.loads(model.requests[1][1][-1].content),
+            {"content": "KM_TO_MI = 0.621371\n"},
+        )
+        preview.assert_called_once_with("converter.py", diff)
+        tool_reply = model.requests[2][1][-1]
+        self.assertEqual(tool_reply.tool_call_id, "preview")
+        self.assertEqual(
+            json.loads(tool_reply.content), {"path": "converter.py", "previewed": True}
+        )
+        self.assertEqual(target.read_bytes(), b"KM_TO_MI = 0.621371\n")
+
+    def test_preview_mode_rejects_blank_proposals_and_unavailable_tools(self) -> None:
+        """Send a blank patch and request tools outside the preview tool list.
+        Verify that the model receives errors and no preview or write occurs.
+        """
+        target = self.root / "converter.py"
+        target.write_bytes(b"original\n")
+        calls = (
+            ToolCall("blank", "propose_diff", {"path": "converter.py", "diff": "  "}),
+            ToolCall(
+                "write",
+                "write_file",
+                {"path": "converter.py", "content": "changed", "overwrite": True},
+            ),
+            ToolCall("run", "run_tests", {"path": "converter.py"}),
+        )
+        model = ScriptedModel(
+            Message("assistant", tool_calls=calls),
+            Message("assistant", "No diff proposed."),
+        )
+        preview = Mock()
+
+        run_harness(
+            self.workspace,
+            "test-model",
+            "Propose a change.",
+            model,
+            on_diff_preview=preview,
+        )
+
+        replies = model.requests[1][1][-len(calls) :]
+        errors = [json.loads(reply.content)["error"] for reply in replies]
+        self.assertIn("non-empty path and diff", errors[0])
+        self.assertIn("Unknown tool (write_file)", errors[1])
+        self.assertIn("Unknown tool (run_tests)", errors[2])
+        preview.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"original\n")
 
     def test_tool_errors_are_returned_without_overwriting_the_file(self) -> None:
         """Submit an unknown tool and two invalid attempts to overwrite a file.

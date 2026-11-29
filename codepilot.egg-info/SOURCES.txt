@@ -1,3 +1,4 @@
+README.md
 pyproject.toml
 codepilot.egg-info/PKG-INFO
 codepilot.egg-info/SOURCES.txt
@@ -7,4 +8,9 @@ codepilot.egg-info/top_level.txt
 coding_assistant/__init__.py
 coding_assistant/cli.py
 coding_assistant/harness.py
+coding_assistant/openrouter_client.py
 coding_assistant/workspace.py
+tests/test_cli.py
+tests/test_harness.py
+tests/test_openrouter_client.py
+tests/test_workspace.py
