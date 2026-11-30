@@ -47,12 +47,14 @@ class CliFormatTests(unittest.TestCase):
             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
             patch("coding_assistant.cli.Workspace") as make_workspace,
             patch("coding_assistant.cli.OpenRouterClient") as make_client,
+            patch("coding_assistant.cli.perf_counter", side_effect=[10.0, 11.0]),
             patch(
                 "coding_assistant.cli.run_harness",
                 return_value=HarnessResult("Request completed.", ()),
             ) as run,
             redirect_stdout(stdout),
         ):
+            make_client.return_value.usage_totals.return_value = (None, None)
             self.assertEqual(main(), 0)
 
         make_workspace.assert_called_once_with(workspace.resolve())
@@ -65,7 +67,11 @@ class CliFormatTests(unittest.TestCase):
             on_diff_preview=None,
             on_diff_result=None,
         )
-        self.assertEqual(stdout.getvalue(), "Request completed.\n")
+        self.assertEqual(
+            stdout.getvalue(),
+            "Request completed.\n\nRun metrics\n  Output tokens: unavailable\n"
+            "  Elapsed time: 1.00 s\n  Cost: unavailable\n",
+        )
 
     def test_rejects_missing_model(self) -> None:
         self.assert_usage_error(["Create a converter"], "required: --model")
@@ -206,6 +212,7 @@ class CliWorkflowTests(unittest.TestCase):
         Check that the CLI reports the API error and exits with status one.
         """
         stderr = StringIO()
+        stdout = StringIO()
         rejection = HTTPError(
             "https://openrouter.ai", 401, "unauthorized", {}, BytesIO()
         )
@@ -216,14 +223,21 @@ class CliWorkflowTests(unittest.TestCase):
                 ["codepilot", "--model", "test-model", "Create a converter"],
             ),
             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+            patch("coding_assistant.cli.perf_counter", side_effect=[5.0, 7.5]),
             patch("coding_assistant.openrouter_client.urlopen", side_effect=rejection),
             redirect_stderr(stderr),
+            redirect_stdout(stdout),
             self.assertRaises(SystemExit) as error,
         ):
             main()
 
         self.assertEqual(error.exception.code, 1)
         self.assertIn("HTTP 401", stderr.getvalue())
+        self.assertEqual(
+            stdout.getvalue(),
+            "\nRun metrics\n  Output tokens: unavailable\n"
+            "  Elapsed time: 2.50 s\n  Cost: unavailable\n",
+        )
 
     def test_cli_creates_converter_and_reports_test_status(self) -> None:
         """Run the CLI against mocked model replies in a fresh workspace.
@@ -245,10 +259,19 @@ class ConverterTests(unittest.TestCase):
                 contents = source.replace("EXPECTED", str(expected))
                 responses = (
                     self.tool_response(
-                        "write_file", {"path": "converter.py", "content": contents}
+                        "write_file",
+                        {"path": "converter.py", "content": contents},
+                        usage={"completion_tokens": 300, "cost": 0.0012},
                     ),
-                    self.tool_response("run_tests", {"path": "converter.py"}),
-                    self.completion(content="Created the converter."),
+                    self.tool_response(
+                        "run_tests",
+                        {"path": "converter.py"},
+                        usage={"completion_tokens": 100, "cost": 0.0003},
+                    ),
+                    self.completion(
+                        content="Created the converter.",
+                        usage={"completion_tokens": 50, "cost": 0.0001},
+                    ),
                 )
                 stdout = StringIO()
                 argv = [
@@ -262,6 +285,9 @@ class ConverterTests(unittest.TestCase):
                 with (
                     patch.object(sys, "argv", argv),
                     patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                    patch(
+                        "coding_assistant.cli.perf_counter", side_effect=[10.0, 14.27]
+                    ),
                     patch(
                         "coding_assistant.openrouter_client.urlopen",
                         side_effect=responses,
@@ -285,6 +311,12 @@ class ConverterTests(unittest.TestCase):
                 self.assertIn("Created the converter.", output)
                 self.assertIn(f"Unit test run 1 (exit code {status})", output)
                 self.assertIn("Ran 1 test", output)
+                self.assertTrue(
+                    output.endswith(
+                        "Run metrics\n  Output tokens: 450\n"
+                        "  Elapsed time: 4.27 s\n  Cost: $0.0016\n"
+                    )
+                )
                 if status:
                     self.assertIn("AssertionError: 1.0 != 2", output)
                 else:
@@ -339,15 +371,24 @@ class ConverterTests(unittest.TestCase):
                     return answer
 
                 responses = (
-                    self.tool_response("read_file", {"path": "converter.py"}),
                     self.tool_response(
-                        "propose_diff", {"path": "converter.py", "diff": diff}
+                        "read_file",
+                        {"path": "converter.py"},
+                        usage={"completion_tokens": 101, "cost": 0},
                     ),
-                    self.completion(content="Finished."),
+                    self.tool_response(
+                        "propose_diff",
+                        {"path": "converter.py", "diff": diff},
+                        usage={"completion_tokens": 507, "cost": 0},
+                    ),
+                    self.completion(
+                        content="Finished.", usage={"completion_tokens": 234, "cost": 0}
+                    ),
                 )
                 with (
                     patch.object(sys, "argv", argv),
                     patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                    patch("coding_assistant.cli.perf_counter", side_effect=[2.0, 6.27]),
                     patch(
                         "coding_assistant.openrouter_client.urlopen",
                         side_effect=responses,
@@ -363,7 +404,12 @@ class ConverterTests(unittest.TestCase):
                     json.loads(tool_result["content"])["applied"], status == 0
                 )
                 self.assertEqual(target.read_bytes(), expected)
-                self.assertEqual(stdout.getvalue(), preview + f"{outcome}\nFinished.\n")
+                self.assertEqual(
+                    stdout.getvalue(),
+                    preview
+                    + f"{outcome}\nFinished.\n\nRun metrics\n  Output tokens: 842\n"
+                    "  Elapsed time: 4.27 s\n  Cost: $0.00\n",
+                )
 
     def test_cli_explains_why_an_approved_patch_did_not_apply(self) -> None:
         """Send a patch whose context does not match the target file.
@@ -404,7 +450,13 @@ class ConverterTests(unittest.TestCase):
         self.assertIn("Diff not applied.", stderr.getvalue())
         self.assertIn("patch does not apply", stderr.getvalue())
 
-    def tool_response(self, name: str, arguments: dict[str, str]) -> BytesIO:
+    def tool_response(
+        self,
+        name: str,
+        arguments: dict[str, str],
+        *,
+        usage: dict[str, int | float] | None = None,
+    ) -> BytesIO:
         """Build an OpenRouter reply requesting one workspace tool.
         Use the tool name to give each fixture call a distinct ID.
         """
@@ -413,11 +465,17 @@ class ConverterTests(unittest.TestCase):
             "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)},
         }
-        return self.completion(content=None, tool_calls=[call])
+        return self.completion(content=None, tool_calls=[call], usage=usage)
 
-    def completion(self, **message: object) -> BytesIO:
+    def completion(
+        self, *, usage: dict[str, int | float] | None = None, **message: object
+    ) -> BytesIO:
         """Encode a mock OpenRouter assistant message.
         Return an in-memory HTTP response body.
         """
-        payload = {"choices": [{"message": {"role": "assistant", **message}}]}
+        payload: dict[str, object] = {
+            "choices": [{"message": {"role": "assistant", **message}}]
+        }
+        if usage is not None:
+            payload["usage"] = usage
         return BytesIO(json.dumps(payload).encode("utf-8"))

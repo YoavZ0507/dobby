@@ -1,5 +1,6 @@
 import json
 import unittest
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,6 +35,42 @@ def write_call(arguments: str) -> dict[str, object]:
 
 
 class OpenRouterClientTests(unittest.TestCase):
+    def test_missing_usage_fields_make_only_their_own_total_unavailable(self) -> None:
+        """Send multiple completions with one measurement missing in a turn.
+        Verify that the complete metric still totals correctly, including zero cost.
+        """
+        cases = (
+            ({"cost": 0}, (None, Decimal(0))),
+            ({"completion_tokens": 5}, (13, None)),
+        )
+        for second_usage, expected in cases:
+            with self.subTest(second_usage=second_usage):
+                responses = [
+                    BytesIO(
+                        json.dumps(
+                            {
+                                "usage": usage,
+                                "choices": [
+                                    {
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": "Hello.",
+                                        }
+                                    }
+                                ],
+                            }
+                        ).encode()
+                    )
+                    for usage in ({"completion_tokens": 8, "cost": 0}, second_usage)
+                ]
+                client = OpenRouterClient("test-key")
+                with patch(
+                    "coding_assistant.openrouter_client.urlopen", side_effect=responses
+                ):
+                    client("example/model", (), TOOLS)
+                    client("example/model", (), TOOLS)
+                self.assertEqual(client.usage_totals(), expected)
+
     def test_sends_chat_request_and_parses_text(self) -> None:
         """Inspect the outgoing URL, headers and JSON request.
         Check that the client returns text in a harness message.
