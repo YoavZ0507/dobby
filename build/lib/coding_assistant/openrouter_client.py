@@ -1,6 +1,7 @@
 """OpenRouter HTTP adapter for the harness model interface."""
 
 import json
+from decimal import Decimal
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -23,6 +24,20 @@ class OpenRouterClient:
         if not self._api_key or any(character.isspace() for character in self._api_key):
             raise OpenRouterError("A valid OpenRouter API key is required")
         self._timeout = timeout
+        self._usage: list[tuple[int | None, Decimal | None]] = []
+
+    def usage_totals(self) -> tuple[int | None, Decimal | None]:
+        """Sum output tokens and reported cost across all requests.
+        A total is unavailable if any request lacks that measurement.
+        """
+        tokens = [count for count, _ in self._usage if count is not None]
+        costs = [cost for _, cost in self._usage if cost is not None]
+        return (
+            sum(tokens) if tokens and len(tokens) == len(self._usage) else None,
+            sum(costs, Decimal(0))
+            if costs and len(costs) == len(self._usage)
+            else None,
+        )
 
     def __call__(
         self,
@@ -50,29 +65,62 @@ class OpenRouterClient:
             method="POST",
         )
 
+        reply: object = None
         try:
-            with urlopen(request, timeout=self._timeout) as response:
-                body = response.read()
-        except HTTPError as error:
-            error.close()
-            raise OpenRouterError(
-                f"OpenRouter rejected the request (HTTP {error.code})"
-            ) from None
-        except (URLError, TimeoutError) as error:
-            if isinstance(error, TimeoutError) or isinstance(
-                error.reason, TimeoutError
-            ):
-                raise OpenRouterError("The OpenRouter request timed out") from None
-            raise OpenRouterError("Could not connect to OpenRouter") from None
-        except (OSError, HTTPException):
-            raise OpenRouterError("Could not read the OpenRouter response") from None
+            reply = _send_request(request, self._timeout)
+            return _decode_reply(reply)
+        finally:
+            self._usage.append(_read_usage(reply))
 
-        try:
-            reply = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            raise OpenRouterError("OpenRouter returned invalid JSON") from None
 
-        return _decode_reply(reply)
+def _send_request(request: Request, timeout: float) -> object:
+    """Send a chat completion request and decode its JSON body.
+    Translate transport and response errors into OpenRouter errors.
+    """
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except HTTPError as error:
+        error.close()
+        raise OpenRouterError(
+            f"OpenRouter rejected the request (HTTP {error.code})"
+        ) from None
+    except (URLError, TimeoutError) as error:
+        if isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError):
+            raise OpenRouterError("The OpenRouter request timed out") from None
+        raise OpenRouterError("Could not connect to OpenRouter") from None
+    except (OSError, HTTPException):
+        raise OpenRouterError("Could not read the OpenRouter response") from None
+
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise OpenRouterError("OpenRouter returned invalid JSON") from None
+
+
+def _read_usage(reply: object) -> tuple[int | None, Decimal | None]:
+    """Extract the reported completion token count and cost.
+    Keep missing and invalid entries unavailable, including on failed requests.
+    """
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    if not isinstance(usage, dict):
+        return None, None
+
+    raw_tokens = usage.get("completion_tokens")
+    tokens = (
+        raw_tokens
+        if isinstance(raw_tokens, int)
+        and not isinstance(raw_tokens, bool)
+        and raw_tokens >= 0
+        else None
+    )
+    raw_cost = usage.get("cost")
+    cost = None
+    if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+        amount = Decimal(str(raw_cost))
+        if amount.is_finite() and amount >= 0:
+            cost = amount
+    return tokens, cost
 
 
 def _encode_message(message: Message) -> dict[str, object]:

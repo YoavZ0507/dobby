@@ -5,6 +5,7 @@ import os
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from time import perf_counter
 
 from .harness import run_harness
 from .openrouter_client import OpenRouterClient
@@ -33,6 +34,22 @@ def _print_diff_result(result: Mapping[str, object]) -> None:
         print(f"Diff not applied. {result['error']}", file=sys.stderr)
     elif "reason" in result:
         print(f"Diff not applied. {result['reason']}")
+
+
+def _print_run_metrics(client: OpenRouterClient | None, elapsed: float) -> None:
+    """Print the totals and wall-clock duration for this run.
+    Label missing measurements and keep reported costs below one cent visible.
+    """
+    tokens, cost = client.usage_totals() if client is not None else (None, None)
+    formatted_cost = "unavailable"
+    if cost is not None:
+        whole, _, fraction = format(cost, "f").partition(".")
+        formatted_cost = f"${whole}.{fraction.ljust(2, '0')}"
+
+    print("\nRun metrics")
+    print(f"  Output tokens: {tokens if tokens is not None else 'unavailable'}")
+    print(f"  Elapsed time: {elapsed:.2f} s")
+    print(f"  Cost: {formatted_cost}")
 
 
 def main() -> int:
@@ -74,9 +91,11 @@ def main() -> int:
     if not api_key.strip():
         parser.exit(1, f"{parser.prog}: error: set OPENROUTER_API_KEY before running\n")
 
+    diff_mode = args.edit_mode == "diff"
+    client = None
+    started_at = perf_counter()
     try:
         client = OpenRouterClient(api_key)
-        diff_mode = args.edit_mode == "diff"
         result = run_harness(
             Workspace(workspace.resolve()),
             args.model,
@@ -86,14 +105,19 @@ def main() -> int:
             on_diff_result=_print_diff_result if diff_mode else None,
         )
     except (OSError, RuntimeError) as error:
-        parser.exit(1, f"{parser.prog}: error: {error}\n")
+        elapsed = perf_counter() - started_at
+        print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        _print_run_metrics(client, elapsed)
+        parser.exit(1)
 
+    elapsed = perf_counter() - started_at
     print(result.response)
     for index, test_run in enumerate(result.test_runs, start=1):
         print(f"\nUnit test run {index} (exit code {test_run.returncode})")
         for output in (test_run.stdout, test_run.stderr):
             if output:
                 print(output.rstrip("\n"))
+    _print_run_metrics(client, elapsed)
 
     if diff_mode and not result.diff_applied:
         return 1

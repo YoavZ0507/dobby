@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from time import perf_counter
 
-from .harness import run_harness
+from .harness import DEFAULT_MODEL_CALL_LIMIT, HarnessRunError, RunSummary, run_harness
 from .openrouter_client import OpenRouterClient
 from .workspace import Workspace
 
@@ -34,6 +34,16 @@ def _print_diff_result(result: Mapping[str, object]) -> None:
         print(f"Diff not applied. {result['error']}", file=sys.stderr)
     elif "reason" in result:
         print(f"Diff not applied. {result['reason']}")
+
+
+def _print_run_summary(summary: RunSummary) -> None:
+    """Print the call limit and the number of model requests attempted.
+    Show the reason the harness stopped.
+    """
+    print("\nRun summary")
+    print(f"  Model call limit: {summary.model_call_limit}")
+    print(f"  Model calls made: {summary.model_calls_made}")
+    print(f"  Stop reason: {summary.stop_reason}")
 
 
 def _print_run_metrics(client: OpenRouterClient | None, elapsed: float) -> None:
@@ -107,6 +117,12 @@ def main() -> int:
     except (OSError, RuntimeError) as error:
         elapsed = perf_counter() - started_at
         print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        summary = (
+            error.summary
+            if isinstance(error, HarnessRunError)
+            else RunSummary(DEFAULT_MODEL_CALL_LIMIT, 0, str(error))
+        )
+        _print_run_summary(summary)
         _print_run_metrics(client, elapsed)
         parser.exit(1)
 
@@ -117,6 +133,7 @@ def main() -> int:
         for output in (test_run.stdout, test_run.stderr):
             if output:
                 print(output.rstrip("\n"))
+    _print_run_summary(result.summary)
     _print_run_metrics(client, elapsed)
 
     if diff_mode and not result.diff_applied:

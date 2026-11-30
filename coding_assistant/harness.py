@@ -114,12 +114,30 @@ class Message:
 ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], Message]
 DiffPreview = Callable[[str, str], bool | None]
 DiffResultHandler = Callable[[Mapping[str, object]], None]
+DEFAULT_MODEL_CALL_LIMIT = 10
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    model_call_limit: int
+    model_calls_made: int
+    stop_reason: str
+
+
+class HarnessRunError(RuntimeError):
+    def __init__(self, message: str, summary: RunSummary) -> None:
+        """Report a run failure with its user-facing error message.
+        Preserve the calls made and the reason the run stopped.
+        """
+        super().__init__(message)
+        self.summary = summary
 
 
 @dataclass(frozen=True)
 class HarnessResult:
     response: str
     test_runs: tuple[CompletedProcess[str], ...]
+    summary: RunSummary
     diff_applied: bool = False
 
 
@@ -129,7 +147,7 @@ def run_harness(
     prompt: str,
     model_client: ModelClient,
     *,
-    max_turns: int = 10,
+    max_turns: int = DEFAULT_MODEL_CALL_LIMIT,
     on_diff_preview: DiffPreview | None = None,
     on_diff_result: DiffResultHandler | None = None,
 ) -> HarnessResult:
@@ -142,13 +160,24 @@ def run_harness(
     test_runs: list[CompletedProcess[str]] = []
     file_versions: dict[Path, bytes] = {}
     diff_applied = False
+    calls_made = 0
 
-    for _ in range(max_turns):
-        reply = model_client(model_id, tuple(messages), tools)
+    for calls_made in range(1, max_turns + 1):
+        try:
+            reply = model_client(model_id, tuple(messages), tools)
+        except (OSError, RuntimeError) as error:
+            reason = str(error) or type(error).__name__
+            raise HarnessRunError(
+                reason, RunSummary(max_turns, calls_made, reason)
+            ) from error
         if not reply.tool_calls:
             if not reply.content.strip():
-                raise RuntimeError("Model returned an empty final reply")
-            return HarnessResult(reply.content, tuple(test_runs), diff_applied)
+                reason = "Model returned an empty final reply"
+                raise HarnessRunError(reason, RunSummary(max_turns, calls_made, reason))
+            summary = RunSummary(
+                max_turns, calls_made, "Model returned a final response"
+            )
+            return HarnessResult(reply.content, tuple(test_runs), summary, diff_applied)
 
         messages.append(reply)
         for call in reply.tool_calls:
@@ -174,7 +203,10 @@ def run_harness(
                     on_diff_result(result)
             messages.append(Message("tool", json.dumps(result), tool_call_id=call.id))
 
-    raise RuntimeError(f"Model did not finish within {max_turns} turns")
+    raise HarnessRunError(
+        f"Model did not finish within {max_turns} turns",
+        RunSummary(max_turns, calls_made, "Model call limit reached"),
+    )
 
 
 def _run_tool(

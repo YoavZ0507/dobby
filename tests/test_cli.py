@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from coding_assistant.cli import main
-from coding_assistant.harness import HarnessResult
+from coding_assistant.harness import HarnessResult, RunSummary
 
 
 class CliFormatTests(unittest.TestCase):
@@ -50,7 +50,11 @@ class CliFormatTests(unittest.TestCase):
             patch("coding_assistant.cli.perf_counter", side_effect=[10.0, 11.0]),
             patch(
                 "coding_assistant.cli.run_harness",
-                return_value=HarnessResult("Request completed.", ()),
+                return_value=HarnessResult(
+                    "Request completed.",
+                    (),
+                    RunSummary(10, 1, "Model returned a final response"),
+                ),
             ) as run,
             redirect_stdout(stdout),
         ):
@@ -69,7 +73,9 @@ class CliFormatTests(unittest.TestCase):
         )
         self.assertEqual(
             stdout.getvalue(),
-            "Request completed.\n\nRun metrics\n  Output tokens: unavailable\n"
+            "Request completed.\n\nRun summary\n  Model call limit: 10\n"
+            "  Model calls made: 1\n  Stop reason: Model returned a final response\n"
+            "\nRun metrics\n  Output tokens: unavailable\n"
             "  Elapsed time: 1.00 s\n  Cost: unavailable\n",
         )
 
@@ -235,6 +241,8 @@ class CliWorkflowTests(unittest.TestCase):
         self.assertIn("HTTP 401", stderr.getvalue())
         self.assertEqual(
             stdout.getvalue(),
+            "\nRun summary\n  Model call limit: 10\n  Model calls made: 1\n"
+            "  Stop reason: OpenRouter rejected the request (HTTP 401)\n"
             "\nRun metrics\n  Output tokens: unavailable\n"
             "  Elapsed time: 2.50 s\n  Cost: unavailable\n",
         )
@@ -311,6 +319,11 @@ class ConverterTests(unittest.TestCase):
                 self.assertIn("Created the converter.", output)
                 self.assertIn(f"Unit test run 1 (exit code {status})", output)
                 self.assertIn("Ran 1 test", output)
+                self.assertIn(
+                    "Run summary\n  Model call limit: 10\n  Model calls made: 3\n"
+                    "  Stop reason: Model returned a final response\n\nRun metrics\n",
+                    output,
+                )
                 self.assertTrue(
                     output.endswith(
                         "Run metrics\n  Output tokens: 450\n"
@@ -407,7 +420,9 @@ class ConverterTests(unittest.TestCase):
                 self.assertEqual(
                     stdout.getvalue(),
                     preview
-                    + f"{outcome}\nFinished.\n\nRun metrics\n  Output tokens: 842\n"
+                    + f"{outcome}\nFinished.\n\nRun summary\n  Model call limit: 10\n"
+                    "  Model calls made: 3\n  Stop reason: Model returned a final response\n"
+                    "\nRun metrics\n  Output tokens: 842\n"
                     "  Elapsed time: 4.27 s\n  Cost: $0.00\n",
                 )
 
@@ -449,6 +464,44 @@ class ConverterTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"original\n")
         self.assertIn("Diff not applied.", stderr.getvalue())
         self.assertIn("patch does not apply", stderr.getvalue())
+
+    def test_cli_reports_when_the_model_call_limit_is_reached(self) -> None:
+        """Keep asking for a workspace tool until the harness reaches its limit.
+        Verify the displayed reason, call count, and failure exit status.
+        """
+        stdout = StringIO()
+        stderr = StringIO()
+        responses = [
+            self.tool_response("read_file", {"path": "missing.py"}) for _ in range(10)
+        ]
+        with TemporaryDirectory() as directory:
+            argv = [
+                "codepilot",
+                "--model",
+                "test-model",
+                "--workspace",
+                directory,
+                "Read a file.",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch(
+                    "coding_assistant.openrouter_client.urlopen", side_effect=responses
+                ) as send,
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+                self.assertRaises(SystemExit) as error,
+            ):
+                main()
+
+        self.assertEqual(error.exception.code, 1)
+        self.assertEqual(send.call_count, 10)
+        self.assertIn(
+            "Run summary\n  Model call limit: 10\n  Model calls made: 10\n"
+            "  Stop reason: Model call limit reached\n\nRun metrics\n",
+            stdout.getvalue(),
+        )
 
     def tool_response(
         self,
