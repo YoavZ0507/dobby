@@ -69,7 +69,7 @@ DIFF_TOOLS: tuple[ToolDefinition, ...] = (
     READ_FILE_TOOL,
     {
         "name": "propose_diff",
-        "description": "Preview a unified diff for one existing file in the workspace.",
+        "description": "Preview a unified diff for one existing file and apply it with user approval.",
         "parameters": {
             "type": "object",
             "properties": {"path": {"type": "string"}, "diff": {"type": "string"}},
@@ -89,8 +89,9 @@ SYSTEM_PROMPT = (
 DIFF_SYSTEM_PROMPT = (
     "Read the file the developer wants to edit with read_file. "
     "Send the requested changes as a unified diff in a propose_diff tool call. "
-    "Include the file headers and hunk context, without Markdown fences. "
-    "The tool only previews the proposal. Summarize what was proposed."
+    "Use a/ and b/ in the file headers and include hunk context, without Markdown fences. "
+    "The tool previews the change before seeking approval. Summarize the actual tool result. "
+    "If the user declines, finish without proposing another change."
 )
 
 
@@ -111,13 +112,15 @@ class Message:
 
 
 ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], Message]
-DiffPreview = Callable[[str, str], None]
+DiffPreview = Callable[[str, str], bool | None]
+DiffResultHandler = Callable[[Mapping[str, object]], None]
 
 
 @dataclass(frozen=True)
 class HarnessResult:
     response: str
     test_runs: tuple[CompletedProcess[str], ...]
+    diff_applied: bool = False
 
 
 def run_harness(
@@ -128,22 +131,24 @@ def run_harness(
     *,
     max_turns: int = 10,
     on_diff_preview: DiffPreview | None = None,
+    on_diff_result: DiffResultHandler | None = None,
 ) -> HarnessResult:
-    """Run the model's tools, using preview mode when a receiver is supplied.
-    Return the final answer and captured test runs within the turn limit.
+    """Run the model's tools and request approval for unified diffs.
+    Return the final answer, captured test runs, and whether a diff was applied.
     """
     tools = DIFF_TOOLS if on_diff_preview is not None else TOOLS
     instructions = DIFF_SYSTEM_PROMPT if on_diff_preview is not None else SYSTEM_PROMPT
     messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[CompletedProcess[str]] = []
     file_versions: dict[Path, bytes] = {}
+    diff_applied = False
 
     for _ in range(max_turns):
         reply = model_client(model_id, tuple(messages), tools)
         if not reply.tool_calls:
             if not reply.content.strip():
                 raise RuntimeError("Model returned an empty final reply")
-            return HarnessResult(reply.content, tuple(test_runs))
+            return HarnessResult(reply.content, tuple(test_runs), diff_applied)
 
         messages.append(reply)
         for call in reply.tool_calls:
@@ -163,6 +168,10 @@ def run_harness(
                 TimeoutExpired,
             ) as error:
                 result = {"error": str(error)}
+            if call.name == "propose_diff" and on_diff_preview is not None:
+                diff_applied = diff_applied or result.get("applied") is True
+                if on_diff_result is not None:
+                    on_diff_result(result)
             messages.append(Message("tool", json.dumps(result), tool_call_id=call.id))
 
     raise RuntimeError(f"Model did not finish within {max_turns} turns")
@@ -207,7 +216,16 @@ def _run_tool(
         diff = cast(str, call.arguments["diff"])
         if not path.strip() or not diff.strip():
             raise ValueError("A diff proposal requires a non-empty path and diff")
-        on_diff_preview(path, diff)
+        approval = on_diff_preview(path, diff)
+        if approval is True:
+            workspace.apply_diff(path, diff, file_versions)
+            return {"path": path, "applied": True}
+        if approval is False:
+            return {
+                "path": path,
+                "applied": False,
+                "reason": "User declined the change.",
+            }
         return {"path": path, "previewed": True}
     if call.name == "write_file":
         content = cast(str, call.arguments["content"])

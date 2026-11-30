@@ -6,7 +6,7 @@ Usage:
 
 Example:
     python converter.py km-to-mi 10
-    6.21371
+    6.2137119223733395
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
-KM_TO_MI = 0.621371
+KM_TO_MI = 1 / 1.609344
 
 
 def km_to_mi(kilometers: float) -> float:
@@ -60,7 +60,7 @@ class ConverterTests(unittest.TestCase):
         status, stdout, stderr = self.run_main(["km-to-mi", "10"])
 
         self.assertEqual(status, 0)
-        self.assertEqual(stdout, "6.21371\n")
+        self.assertEqual(stdout, "6.2137119223733395\n")
         self.assertEqual(stderr, "")
 
     def test_km_to_mi_accepts_fractional_distance(self) -> None:

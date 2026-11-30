@@ -1,9 +1,12 @@
 """File and test operations for the selected workspace."""
 
 import os
+import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 _UNITTEST_RUNNER = """\
 import io
@@ -19,6 +22,30 @@ if result.testsRun == 0 and result.wasSuccessful():
 sys.stderr.write(output.getvalue())
 sys.exit(0 if result.wasSuccessful() else 1)
 """
+
+
+def _git_apply(directory: Path, patch: bytes, *options: str) -> bytes:
+    """Run Git's patch parser in an isolated staging directory.
+    Return its output or raise an error with the reason the patch was rejected.
+    """
+    result = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "--unidiff-zero", *options],
+        input=patch,
+        cwd=directory,
+        env={
+            "PATH": os.environ.get("PATH", os.defpath),
+            "GIT_CEILING_DIRECTORIES": str(directory.parent),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        },
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(detail or "Git could not apply the diff")
+    return result.stdout
 
 
 class Workspace:
@@ -51,6 +78,48 @@ class Workspace:
         mode = "w" if overwrite else "x"
         with target.open(mode, encoding="utf-8", newline="") as file:
             file.write(content)
+
+    def apply_diff(
+        self, path: str, diff: str, file_versions: Mapping[Path, bytes]
+    ) -> None:
+        """Apply one textual patch to the exact version the model read.
+        Replace the target atomically after validating the complete staged edit.
+        """
+        target = self._resolve_path(path)
+        expected = file_versions.get(target)
+        if expected is None:
+            raise ValueError(f"Read {path} before proposing a diff")
+        if not target.is_file() or target.read_bytes() != expected:
+            raise ValueError(f"File changed since it was read ({path})")
+
+        relative = target.relative_to(self._root)
+        patch = (diff if diff.endswith("\n") else diff + "\n").encode("utf-8")
+        with TemporaryDirectory() as directory:
+            staging = Path(directory).resolve()
+            stats = _git_apply(staging, patch, "--numstat", "--summary", "-z")
+            fields = stats.removesuffix(b"\0").split(b"\t", 2)
+            if (
+                len(fields) != 3
+                or not all(field.isdigit() for field in fields[:2])
+                or fields[2] != os.fsencode(relative.as_posix())
+            ):
+                raise ValueError(
+                    "The diff must modify only the requested existing file"
+                )
+
+            staged_file = staging / relative
+            staged_file.parent.mkdir(parents=True, exist_ok=True)
+            staged_file.write_bytes(expected)
+            _git_apply(staging, patch)
+            updated = staged_file.read_bytes()
+
+        with TemporaryDirectory(dir=target.parent) as directory:
+            replacement = Path(directory) / target.name
+            replacement.write_bytes(updated)
+            replacement.chmod(stat.S_IMODE(target.stat().st_mode))
+            if self._resolve_path(path) != target or target.read_bytes() != expected:
+                raise ValueError(f"File changed since it was read ({path})")
+            replacement.replace(target)
 
     def run_tests(self, path: str | Path) -> subprocess.CompletedProcess[str]:
         """Run unittest on an existing Python file with the workspace as cwd.

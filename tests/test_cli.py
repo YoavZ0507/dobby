@@ -63,6 +63,7 @@ class CliFormatTests(unittest.TestCase):
             prompt,
             make_client.return_value,
             on_diff_preview=None,
+            on_diff_result=None,
         )
         self.assertEqual(stdout.getvalue(), "Request completed.\n")
 
@@ -289,11 +290,12 @@ class ConverterTests(unittest.TestCase):
                 else:
                     self.assertIn("OK", output)
 
-    def test_cli_displays_proposed_diff_before_the_final_response(self) -> None:
-        """Run diff preview mode using a mocked model and a real workspace.
-        Check that the CLI prints the approved format and preserves the file.
+    def test_cli_previews_the_diff_then_obeys_the_users_decision(self) -> None:
+        """Propose a patch in a real workspace with mocked model and user replies.
+        Check that only explicit approval changes the file and reports success.
         """
         original = b"KM_TO_MI = 0.621371\n"
+        updated = b"KM_TO_MI = 1 / 1.609344\n"
         diff = (
             "--- a/converter.py\n"
             "+++ b/converter.py\n"
@@ -302,22 +304,81 @@ class ConverterTests(unittest.TestCase):
             "+KM_TO_MI = 1 / 1.609344"
         )
         preview = f"Proposed changes for converter.py\n{diff}\n"
-        stdout = StringIO()
+        for answer, status, expected, outcome in (
+            ("yes", 0, updated, "Applied changes to converter.py"),
+            ("", 1, original, "Diff not applied. User declined the change."),
+        ):
+            with self.subTest(answer=answer), TemporaryDirectory() as directory:
+                target = Path(directory) / "converter.py"
+                target.write_bytes(original)
+                stdout = StringIO()
+                argv = [
+                    "codepilot",
+                    "--model",
+                    "test-model",
+                    "--workspace",
+                    directory,
+                    "--edit-mode",
+                    "diff",
+                    "Correct the conversion factor.",
+                ]
 
-        def responses():
-            """Return read and preview requests before the final summary.
-            Verify that the preview is visible when the model receives the result.
-            """
-            yield self.tool_response("read_file", {"path": "converter.py"})
-            yield self.tool_response(
-                "propose_diff", {"path": "converter.py", "diff": diff}
-            )
-            self.assertEqual(stdout.getvalue(), preview)
-            yield self.completion(content="Proposed a more precise conversion.")
+                def confirm(
+                    question: str,
+                    *,
+                    stdout: StringIO = stdout,
+                    target: Path = target,
+                    answer: str = answer,
+                ) -> str:
+                    """Answer while the preview is visible and the file is intact.
+                    Verify that the CLI asks for explicit approval.
+                    """
+                    self.assertEqual(stdout.getvalue(), preview)
+                    self.assertEqual(target.read_bytes(), original)
+                    self.assertEqual(question, "Apply these changes? [y/N] ")
+                    return answer
 
+                responses = (
+                    self.tool_response("read_file", {"path": "converter.py"}),
+                    self.tool_response(
+                        "propose_diff", {"path": "converter.py", "diff": diff}
+                    ),
+                    self.completion(content="Finished."),
+                )
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                    patch(
+                        "coding_assistant.openrouter_client.urlopen",
+                        side_effect=responses,
+                    ) as send,
+                    patch("builtins.input", side_effect=confirm) as confirm_input,
+                    redirect_stdout(stdout),
+                ):
+                    self.assertEqual(main(), status)
+
+                confirm_input.assert_called_once()
+                tool_result = json.loads(send.call_args.args[0].data)["messages"][-1]
+                self.assertIs(
+                    json.loads(tool_result["content"])["applied"], status == 0
+                )
+                self.assertEqual(target.read_bytes(), expected)
+                self.assertEqual(stdout.getvalue(), preview + f"{outcome}\nFinished.\n")
+
+    def test_cli_explains_why_an_approved_patch_did_not_apply(self) -> None:
+        """Send a patch whose context does not match the target file.
+        Check that the CLI reports the rejection independently of the model.
+        """
+        diff = "--- a/converter.py\n+++ b/converter.py\n@@ -1 +1 @@\n-wrong\n+new\n"
+        responses = (
+            self.tool_response("read_file", {"path": "converter.py"}),
+            self.tool_response("propose_diff", {"path": "converter.py", "diff": diff}),
+            self.completion(content="Finished."),
+        )
+        stderr = StringIO()
         with TemporaryDirectory() as directory:
             target = Path(directory) / "converter.py"
-            target.write_bytes(original)
+            target.write_bytes(b"original\n")
             argv = [
                 "codepilot",
                 "--model",
@@ -326,23 +387,22 @@ class ConverterTests(unittest.TestCase):
                 directory,
                 "--edit-mode",
                 "diff",
-                "Correct the conversion factor.",
+                "Make a change.",
             ]
             with (
                 patch.object(sys, "argv", argv),
                 patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
                 patch(
-                    "coding_assistant.openrouter_client.urlopen",
-                    side_effect=responses(),
+                    "coding_assistant.openrouter_client.urlopen", side_effect=responses
                 ),
-                redirect_stdout(stdout),
+                patch("builtins.input", return_value="y"),
+                redirect_stdout(StringIO()),
+                redirect_stderr(stderr),
             ):
-                self.assertEqual(main(), 0)
-            self.assertEqual(target.read_bytes(), original)
-
-        self.assertEqual(
-            stdout.getvalue(), preview + "Proposed a more precise conversion.\n"
-        )
+                self.assertEqual(main(), 1)
+            self.assertEqual(target.read_bytes(), b"original\n")
+        self.assertIn("Diff not applied.", stderr.getvalue())
+        self.assertIn("patch does not apply", stderr.getvalue())
 
     def tool_response(self, name: str, arguments: dict[str, str]) -> BytesIO:
         """Build an OpenRouter reply requesting one workspace tool.

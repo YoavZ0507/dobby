@@ -2,6 +2,8 @@
 
 import argparse
 import os
+import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from .harness import run_harness
@@ -9,12 +11,28 @@ from .openrouter_client import OpenRouterClient
 from .workspace import Workspace
 
 
-def _print_diff_preview(path: str, diff: str) -> None:
-    """Print the proposal heading and its unified diff.
-    Flush the preview before the next model request.
+def _confirm_diff(path: str, diff: str) -> bool:
+    """Print the proposal and ask whether it should be applied.
+    Accept an explicit yes; an empty or closed input declines the edit.
     """
     print(f"Proposed changes for {path}")
     print(diff, end="" if diff.endswith("\n") else "\n", flush=True)
+    try:
+        return input("Apply these changes? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _print_diff_result(result: Mapping[str, object]) -> None:
+    """Print the recorded outcome of a proposed edit.
+    Show validation and application errors directly to the user.
+    """
+    if result.get("applied") is True:
+        print(f"Applied changes to {result['path']}")
+    elif "error" in result:
+        print(f"Diff not applied. {result['error']}", file=sys.stderr)
+    elif "reason" in result:
+        print(f"Diff not applied. {result['reason']}")
 
 
 def main() -> int:
@@ -36,7 +54,7 @@ def main() -> int:
         "--edit-mode",
         choices=("full", "diff"),
         default="full",
-        help="Write full files or preview a unified diff. Defaults to full.",
+        help="Write full files or preview and approve a unified diff. Defaults to full.",
     )
     parser.add_argument(
         "prompt", help="What you want the assistant to build or change."
@@ -58,12 +76,14 @@ def main() -> int:
 
     try:
         client = OpenRouterClient(api_key)
+        diff_mode = args.edit_mode == "diff"
         result = run_harness(
             Workspace(workspace.resolve()),
             args.model,
             args.prompt,
             client,
-            on_diff_preview=_print_diff_preview if args.edit_mode == "diff" else None,
+            on_diff_preview=_confirm_diff if diff_mode else None,
+            on_diff_result=_print_diff_result if diff_mode else None,
         )
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{parser.prog}: error: {error}\n")
@@ -75,4 +95,6 @@ def main() -> int:
             if output:
                 print(output.rstrip("\n"))
 
+    if diff_mode and not result.diff_applied:
+        return 1
     return int(bool(result.test_runs and result.test_runs[-1].returncode))

@@ -53,6 +53,77 @@ class WorkspaceTests(unittest.TestCase):
 
         self.assertEqual(target.read_text(encoding="utf-8"), "# updated\n")
 
+    def test_diff_applies_when_only_another_file_changed(self) -> None:
+        """Apply a patch with a valid snapshot while a different file changes.
+        Preserve both the unrelated change and the target's executable bit.
+        """
+        target = self.root / "demo.py"
+        target.write_bytes(b"value = 1\n")
+        target.chmod(0o755)
+        path, content, _ = self.workspace.read_file_version("demo.py")
+        unrelated = self.root / "other.py"
+        unrelated.write_bytes(b"other = True\n")
+        diff = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+
+        self.workspace.apply_diff("demo.py", diff, {path: content})
+
+        self.assertEqual(target.read_bytes(), b"value = 2\n")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(unrelated.read_bytes(), b"other = True\n")
+
+    def test_diff_rejects_an_unread_or_changed_target(self) -> None:
+        """Try to patch a file without a matching read snapshot.
+        Verify that the newer content survives both attempts.
+        """
+        target = self.root / "demo.py"
+        target.write_bytes(b"value = 1\n")
+        path, content, _ = self.workspace.read_file_version("demo.py")
+        target.write_bytes(b"value = 3\n")
+        diff = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+
+        with self.assertRaisesRegex(ValueError, "Read demo.py"):
+            self.workspace.apply_diff("demo.py", diff, {})
+        with self.assertRaisesRegex(ValueError, "File changed since it was read"):
+            self.workspace.apply_diff("demo.py", diff, {path: content})
+        self.assertEqual(target.read_bytes(), b"value = 3\n")
+
+    def test_diff_leaves_original_intact_when_a_later_hunk_fails(self) -> None:
+        """Propose two hunks with one matching and one incompatible.
+        Verify that neither changes the original file when the full patch fails.
+        """
+        target = self.root / "demo.py"
+        target.write_bytes(b"one\ntwo\nthree\n")
+        path, content, _ = self.workspace.read_file_version("demo.py")
+        diff = (
+            "--- a/demo.py\n+++ b/demo.py\n"
+            "@@ -1 +1 @@\n-one\n+first\n"
+            "@@ -3 +3 @@\n-wrong\n+last\n"
+        )
+
+        with self.assertRaisesRegex(ValueError, "patch does not apply"):
+            self.workspace.apply_diff("demo.py", diff, {path: content})
+        self.assertEqual(target.read_bytes(), content)
+
+    def test_diff_rejects_a_patch_targeting_more_than_one_file(self) -> None:
+        """Propose changes to the requested file and another file.
+        Verify that both files keep their original content.
+        """
+        target = self.root / "demo.py"
+        other = self.root / "other.py"
+        target.write_bytes(b"one\n")
+        other.write_bytes(b"one\n")
+        path, content, _ = self.workspace.read_file_version("demo.py")
+        single = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-one\n+two\n"
+
+        with self.assertRaisesRegex(ValueError, "only the requested existing file"):
+            self.workspace.apply_diff(
+                "demo.py",
+                single + single.replace("demo.py", "other.py"),
+                {path: content},
+            )
+        self.assertEqual(target.read_bytes(), b"one\n")
+        self.assertEqual(other.read_bytes(), b"one\n")
+
     def test_run_tests_reports_success_and_output(self) -> None:
         (self.root / "demo.py").write_text(
             "import unittest\n"
