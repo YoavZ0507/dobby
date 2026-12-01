@@ -2,11 +2,13 @@
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from typing import Literal, TypedDict, cast
 
+from .respan_tracing import RespanTrace
 from .workspace import Workspace
 
 
@@ -114,12 +116,30 @@ class Message:
 ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], Message]
 DiffPreview = Callable[[str, str], bool | None]
 DiffResultHandler = Callable[[Mapping[str, object]], None]
+DEFAULT_MODEL_CALL_LIMIT = 10
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    model_call_limit: int
+    model_calls_made: int
+    stop_reason: str
+
+
+class HarnessRunError(RuntimeError):
+    def __init__(self, message: str, summary: RunSummary) -> None:
+        """Report a run failure with its user-facing error message.
+        Preserve the calls made and the reason the run stopped.
+        """
+        super().__init__(message)
+        self.summary = summary
 
 
 @dataclass(frozen=True)
 class HarnessResult:
     response: str
     test_runs: tuple[CompletedProcess[str], ...]
+    summary: RunSummary
     diff_applied: bool = False
 
 
@@ -129,9 +149,10 @@ def run_harness(
     prompt: str,
     model_client: ModelClient,
     *,
-    max_turns: int = 10,
+    max_turns: int = DEFAULT_MODEL_CALL_LIMIT,
     on_diff_preview: DiffPreview | None = None,
     on_diff_result: DiffResultHandler | None = None,
+    trace: RespanTrace | None = None,
 ) -> HarnessResult:
     """Run the model's tools and request approval for unified diffs.
     Return the final answer, captured test runs, and whether a diff was applied.
@@ -142,24 +163,72 @@ def run_harness(
     test_runs: list[CompletedProcess[str]] = []
     file_versions: dict[Path, bytes] = {}
     diff_applied = False
+    calls_made = 0
 
-    for _ in range(max_turns):
-        reply = model_client(model_id, tuple(messages), tools)
+    for calls_made in range(1, max_turns + 1):
+        model_span = (
+            trace.span(
+                "model.call",
+                {
+                    "traceloop.span.kind": "chat",
+                    "gen_ai.system": "openrouter",
+                    "gen_ai.request.model": model_id,
+                    "codepilot.model_call": calls_made,
+                },
+            )
+            if trace is not None
+            else nullcontext()
+        )
+        try:
+            with model_span as attributes:
+                reply = model_client(model_id, tuple(messages), tools)
+                if attributes is not None and reply.tool_calls:
+                    attributes["codepilot.tool_call_ids"] = ",".join(
+                        call.id for call in reply.tool_calls
+                    )
+        except (OSError, RuntimeError) as error:
+            reason = str(error) or type(error).__name__
+            raise HarnessRunError(
+                reason, RunSummary(max_turns, calls_made, reason)
+            ) from error
         if not reply.tool_calls:
             if not reply.content.strip():
-                raise RuntimeError("Model returned an empty final reply")
-            return HarnessResult(reply.content, tuple(test_runs), diff_applied)
+                reason = "Model returned an empty final reply"
+                raise HarnessRunError(reason, RunSummary(max_turns, calls_made, reason))
+            summary = RunSummary(
+                max_turns, calls_made, "Model returned a final response"
+            )
+            return HarnessResult(reply.content, tuple(test_runs), summary, diff_applied)
 
         messages.append(reply)
         for call in reply.tool_calls:
-            try:
-                result = _run_tool(
-                    workspace,
-                    call,
-                    test_runs,
-                    file_versions,
-                    on_diff_preview=on_diff_preview,
+            tool_span = (
+                trace.span(
+                    f"tool.{call.name}",
+                    {
+                        "traceloop.span.kind": "tool",
+                        "gen_ai.tool.name": call.name,
+                        "gen_ai.tool.call.id": call.id,
+                        "codepilot.model_call": calls_made,
+                    },
                 )
+                if trace is not None
+                else nullcontext()
+            )
+            try:
+                with tool_span as attributes:
+                    result = _run_tool(
+                        workspace,
+                        call,
+                        test_runs,
+                        file_versions,
+                        on_diff_preview=on_diff_preview,
+                    )
+                    if attributes is not None:
+                        if result.get("applied") is False:
+                            attributes["codepilot.outcome"] = "declined"
+                        elif result.get("returncode", 0) != 0:
+                            attributes["codepilot.outcome"] = "failed"
             except (
                 OSError,
                 ValueError,
@@ -174,7 +243,10 @@ def run_harness(
                     on_diff_result(result)
             messages.append(Message("tool", json.dumps(result), tool_call_id=call.id))
 
-    raise RuntimeError(f"Model did not finish within {max_turns} turns")
+    raise HarnessRunError(
+        f"Model did not finish within {max_turns} turns",
+        RunSummary(max_turns, calls_made, "Model call limit reached"),
+    )
 
 
 def _run_tool(

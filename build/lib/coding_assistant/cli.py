@@ -7,8 +7,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from time import perf_counter
 
-from .harness import run_harness
+from .harness import DEFAULT_MODEL_CALL_LIMIT, HarnessRunError, RunSummary, run_harness
 from .openrouter_client import OpenRouterClient
+from .respan_tracing import RespanExportError, RespanTrace
 from .workspace import Workspace
 
 
@@ -34,6 +35,16 @@ def _print_diff_result(result: Mapping[str, object]) -> None:
         print(f"Diff not applied. {result['error']}", file=sys.stderr)
     elif "reason" in result:
         print(f"Diff not applied. {result['reason']}")
+
+
+def _print_run_summary(summary: RunSummary) -> None:
+    """Print the call limit and the number of model requests attempted.
+    Show the reason the harness stopped.
+    """
+    print("\nRun summary")
+    print(f"  Model call limit: {summary.model_call_limit}")
+    print(f"  Model calls made: {summary.model_calls_made}")
+    print(f"  Stop reason: {summary.stop_reason}")
 
 
 def _print_run_metrics(client: OpenRouterClient | None, elapsed: float) -> None:
@@ -91,6 +102,30 @@ def main() -> int:
     if not api_key.strip():
         parser.exit(1, f"{parser.prog}: error: set OPENROUTER_API_KEY before running\n")
 
+    respan_key = os.environ.get("RESPAN_API_KEY", "").strip()
+    trace = RespanTrace(respan_key) if respan_key else None
+    exit_code = 1
+    try:
+        exit_code = _run_command(parser, args, workspace, api_key, trace)
+    finally:
+        if trace is not None:
+            try:
+                trace.export(succeeded=exit_code == 0)
+            except RespanExportError as error:
+                print(f"codepilot: warning: {error}", file=sys.stderr)
+    return exit_code
+
+
+def _run_command(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    workspace: Path,
+    api_key: str,
+    trace: RespanTrace | None,
+) -> int:
+    """Run the validated request and report its summary, tests, and metrics.
+    Return a shell status that reflects the edit and test results.
+    """
     diff_mode = args.edit_mode == "diff"
     client = None
     started_at = perf_counter()
@@ -103,10 +138,17 @@ def main() -> int:
             client,
             on_diff_preview=_confirm_diff if diff_mode else None,
             on_diff_result=_print_diff_result if diff_mode else None,
+            trace=trace,
         )
     except (OSError, RuntimeError) as error:
         elapsed = perf_counter() - started_at
         print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        summary = (
+            error.summary
+            if isinstance(error, HarnessRunError)
+            else RunSummary(DEFAULT_MODEL_CALL_LIMIT, 0, str(error))
+        )
+        _print_run_summary(summary)
         _print_run_metrics(client, elapsed)
         parser.exit(1)
 
@@ -117,6 +159,7 @@ def main() -> int:
         for output in (test_run.stdout, test_run.stderr):
             if output:
                 print(output.rstrip("\n"))
+    _print_run_summary(result.summary)
     _print_run_metrics(client, elapsed)
 
     if diff_mode and not result.diff_applied:

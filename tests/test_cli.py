@@ -13,6 +13,15 @@ from coding_assistant.cli import main
 from coding_assistant.harness import HarnessResult, RunSummary
 
 
+def setUpModule() -> None:
+    """Disable real trace export for ordinary CLI tests.
+    Restore the caller's environment after the module finishes.
+    """
+    tracing_environment = patch.dict(os.environ, {"RESPAN_API_KEY": ""})
+    tracing_environment.start()
+    unittest.addModuleCleanup(tracing_environment.stop)
+
+
 class CliFormatTests(unittest.TestCase):
     def assert_usage_error(self, arguments: list[str], expected_error: str) -> None:
         stdout = StringIO()
@@ -70,6 +79,7 @@ class CliFormatTests(unittest.TestCase):
             make_client.return_value,
             on_diff_preview=None,
             on_diff_result=None,
+            trace=None,
         )
         self.assertEqual(
             stdout.getvalue(),

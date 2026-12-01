@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A small command-line distance converter.
 
+Converts kilometers to miles.
 Usage:
     python converter.py km-to-mi DISTANCE
 

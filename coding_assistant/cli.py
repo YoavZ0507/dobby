@@ -9,6 +9,7 @@ from time import perf_counter
 
 from .harness import DEFAULT_MODEL_CALL_LIMIT, HarnessRunError, RunSummary, run_harness
 from .openrouter_client import OpenRouterClient
+from .respan_tracing import RespanExportError, RespanTrace
 from .workspace import Workspace
 
 
@@ -101,6 +102,30 @@ def main() -> int:
     if not api_key.strip():
         parser.exit(1, f"{parser.prog}: error: set OPENROUTER_API_KEY before running\n")
 
+    respan_key = os.environ.get("RESPAN_API_KEY", "").strip()
+    trace = RespanTrace(respan_key) if respan_key else None
+    exit_code = 1
+    try:
+        exit_code = _run_command(parser, args, workspace, api_key, trace)
+    finally:
+        if trace is not None:
+            try:
+                trace.export(succeeded=exit_code == 0)
+            except RespanExportError as error:
+                print(f"codepilot: warning: {error}", file=sys.stderr)
+    return exit_code
+
+
+def _run_command(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    workspace: Path,
+    api_key: str,
+    trace: RespanTrace | None,
+) -> int:
+    """Run the validated request and report its summary, tests, and metrics.
+    Return a shell status that reflects the edit and test results.
+    """
     diff_mode = args.edit_mode == "diff"
     client = None
     started_at = perf_counter()
@@ -113,6 +138,7 @@ def main() -> int:
             client,
             on_diff_preview=_confirm_diff if diff_mode else None,
             on_diff_result=_print_diff_result if diff_mode else None,
+            trace=trace,
         )
     except (OSError, RuntimeError) as error:
         elapsed = perf_counter() - started_at

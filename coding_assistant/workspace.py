@@ -132,6 +132,7 @@ class Workspace:
         relative_path = test_file.relative_to(self._root).as_posix()
         environment = os.environ.copy()
         environment.pop("OPENROUTER_API_KEY", None)
+        environment.pop("RESPAN_API_KEY", None)
         return subprocess.run(
             [sys.executable, "-B", "-c", _UNITTEST_RUNNER, f"./{relative_path}"],
             cwd=self._root,

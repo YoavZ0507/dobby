@@ -2,11 +2,13 @@
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from typing import Literal, TypedDict, cast
 
+from .respan_tracing import RespanTrace
 from .workspace import Workspace
 
 
@@ -150,6 +152,7 @@ def run_harness(
     max_turns: int = DEFAULT_MODEL_CALL_LIMIT,
     on_diff_preview: DiffPreview | None = None,
     on_diff_result: DiffResultHandler | None = None,
+    trace: RespanTrace | None = None,
 ) -> HarnessResult:
     """Run the model's tools and request approval for unified diffs.
     Return the final answer, captured test runs, and whether a diff was applied.
@@ -163,8 +166,26 @@ def run_harness(
     calls_made = 0
 
     for calls_made in range(1, max_turns + 1):
+        model_span = (
+            trace.span(
+                "model.call",
+                {
+                    "traceloop.span.kind": "chat",
+                    "gen_ai.system": "openrouter",
+                    "gen_ai.request.model": model_id,
+                    "codepilot.model_call": calls_made,
+                },
+            )
+            if trace is not None
+            else nullcontext()
+        )
         try:
-            reply = model_client(model_id, tuple(messages), tools)
+            with model_span as attributes:
+                reply = model_client(model_id, tuple(messages), tools)
+                if attributes is not None and reply.tool_calls:
+                    attributes["codepilot.tool_call_ids"] = ",".join(
+                        call.id for call in reply.tool_calls
+                    )
         except (OSError, RuntimeError) as error:
             reason = str(error) or type(error).__name__
             raise HarnessRunError(
@@ -181,14 +202,33 @@ def run_harness(
 
         messages.append(reply)
         for call in reply.tool_calls:
-            try:
-                result = _run_tool(
-                    workspace,
-                    call,
-                    test_runs,
-                    file_versions,
-                    on_diff_preview=on_diff_preview,
+            tool_span = (
+                trace.span(
+                    f"tool.{call.name}",
+                    {
+                        "traceloop.span.kind": "tool",
+                        "gen_ai.tool.name": call.name,
+                        "gen_ai.tool.call.id": call.id,
+                        "codepilot.model_call": calls_made,
+                    },
                 )
+                if trace is not None
+                else nullcontext()
+            )
+            try:
+                with tool_span as attributes:
+                    result = _run_tool(
+                        workspace,
+                        call,
+                        test_runs,
+                        file_versions,
+                        on_diff_preview=on_diff_preview,
+                    )
+                    if attributes is not None:
+                        if result.get("applied") is False:
+                            attributes["codepilot.outcome"] = "declined"
+                        elif result.get("returncode", 0) != 0:
+                            attributes["codepilot.outcome"] = "failed"
             except (
                 OSError,
                 ValueError,
