@@ -362,7 +362,10 @@ def run_harness(
                     ):
                         suite_edit_applied = True
                         result["tests"] = _run_suite(run_suite, test_runs)
+                    tool_content = json.dumps(result)
                     if attributes is not None:
+                        if call.name == "search_lines":
+                            attributes["codepilot.search_result"] = tool_content
                         if result.get("applied") is False:
                             attributes["codepilot.outcome"] = "declined"
                         elif result.get("returncode", 0) != 0:
@@ -375,12 +378,13 @@ def run_harness(
                 TimeoutExpired,
             ) as error:
                 result = {"error": str(error)}
+                tool_content = json.dumps(result)
             if call.name == "propose_diff" and on_diff_preview is not None:
                 diff_applied = diff_applied or result.get("applied") is True
                 repair_declined = repair_declined or result.get("applied") is False
                 if on_diff_result is not None:
                     on_diff_result(result)
-            messages.append(Message("tool", json.dumps(result), tool_call_id=call.id))
+            messages.append(Message("tool", tool_content, tool_call_id=call.id))
 
     raise HarnessRunError(
         f"Model did not finish within {max_turns} turns",

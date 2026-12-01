@@ -77,6 +77,42 @@ class RespanTracingTests(unittest.TestCase):
         ):
             self.assertNotIn(value, request.data)
 
+    def test_exports_the_search_result_returned_to_the_model(self) -> None:
+        """Run a simulated search and intercept the trace export.
+        Check the tool call ID and the exact result the model received.
+        """
+        call = ToolCall("search-123", "search_lines", {"query": "convert"})
+        model = Mock(
+            side_effect=[
+                Message("assistant", tool_calls=(call,)),
+                Message("assistant", "Found the conversion."),
+            ]
+        )
+        trace = RespanTrace("fake-respan-key")
+        with TemporaryDirectory() as directory:
+            workspace = Workspace(directory)
+            workspace.write_file("distance.py", "# distance\ndef convert():\n    pass\n")
+            workspace.write_file("credentials.json", "convert excluded-token\n")
+            run_harness(workspace, "test-model", "Find the conversion.", model, trace=trace)
+        with patch(
+            "coding_assistant.respan_tracing.urlopen", return_value=BytesIO(b"{}")
+        ) as send:
+            trace.export(succeeded=True)
+
+        result_message = model.call_args.args[1][-1]
+        self.assertEqual(result_message.tool_call_id, call.id)
+        self.assertEqual(
+            json.loads(result_message.content),
+            {"matches": [{"path": "distance.py", "line_number": 2, "text": "def convert():"}]},
+        )
+        request = send.call_args.args[0]
+        _, _, tool, _ = self.spans_from_body(request.data)
+        self.assertEqual(tool["name"], "tool.search_lines")
+        attributes = self.attributes(tool)
+        self.assertEqual(attributes["gen_ai.tool.call.id"], call.id)
+        self.assertEqual(attributes["codepilot.search_result"], result_message.content)
+        self.assertNotIn(b"excluded-token", request.data)
+
     def test_failed_model_call_still_exports_trace_from_the_cli(self) -> None:
         """Fail the OpenRouter connection before any tool can be called.
         Check both services receive their own key and the trace records the failure.

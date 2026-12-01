@@ -1,0 +1,5 @@
+Metadata-Version: 2.4
+Name: dobby
+Version: 0.1.0
+Summary: A terminal coding assistant for editing and testing a project.
+Requires-Python: >=3.10

@@ -13,19 +13,11 @@ Example:
 from __future__ import annotations
 
 import io
-import math
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
-KM_TO_MI = 1 / 1.609344
-
-
-def km_to_mi(kilometers: float) -> float:
-    """Convert a finite number of kilometers to miles."""
-    if not math.isfinite(kilometers):
-        raise ValueError("distance must be a finite number")
-    return kilometers * KM_TO_MI
+from distance_conversion import KM_TO_MI, km_to_mi
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,7 +77,7 @@ class ConverterTests(unittest.TestCase):
         self.assertIn("finite", stderr)
 
     def test_invalid_command_shows_usage(self) -> None:
-        status, stdout, stderr = self.run_main(["mi-to-km", "10"])
+        status, stdout, stderr = self.run_main(["unknown", "10"])
 
         self.assertEqual(status, 2)
         self.assertEqual(stdout, "")

@@ -37,6 +37,12 @@ class ConverterTests(unittest.TestCase):
         """
         self.assertEqual(self._run_converter("km-to-mi", "1.609344"), (0, "1.0\n", ""))
 
+    def test_miles_to_kilometers_command_prints_only_the_distance(self) -> None:
+        """Convert one mile through the new command.
+        Require the exact distance on standard output and no errors.
+        """
+        self.assertEqual(self._run_converter("mi-to-km", "1"), (0, "1.609344\n", ""))
+
     def test_invalid_distances_report_errors(self) -> None:
         """Pass invalid numeric text and a non-finite number.
         Expect a usage error and an empty standard output for each input.

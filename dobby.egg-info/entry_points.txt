@@ -1,0 +1,2 @@
+[console_scripts]
+dobby = coding_assistant.cli:main
