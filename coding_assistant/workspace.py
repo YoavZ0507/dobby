@@ -143,6 +143,13 @@ class Workspace:
         if not self._root.is_dir():
             raise NotADirectoryError(self._root)
 
+    @property
+    def root(self) -> Path:
+        """Expose the resolved root of the selected workspace.
+        Use it to associate local metadata with this workspace.
+        """
+        return self._root
+
     def list_files(self) -> list[str]:
         """List discoverable paths relative to the resolved workspace.
         Honor workspace ignore files and skip secrets, symlinks and generated files.
