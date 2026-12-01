@@ -515,19 +515,13 @@ class ConverterTests(unittest.TestCase):
 
     def test_cli_explains_why_a_patch_was_rejected_before_approval(self) -> None:
         """Send a patch whose context does not match the target file.
-        Check that the CLI reports the rejection independently of the model.
+        Verify rejection before approval and show the raw patch only in debug mode.
         """
         diff = "--- a/converter.py\n+++ b/converter.py\n@@ -1 +1 @@\n-wrong\n+new\n"
-        responses = (
-            self.tool_response("read_file", {"path": "converter.py"}),
-            self.tool_response("propose_diff", {"path": "converter.py", "diff": diff}),
-            self.completion(content="Finished."),
-        )
-        stderr = StringIO()
         with TemporaryDirectory() as directory:
             target = Path(directory) / "converter.py"
             target.write_bytes(b"original\n")
-            argv = [
+            base_args = [
                 "dobby",
                 "--model",
                 "test-model",
@@ -535,23 +529,33 @@ class ConverterTests(unittest.TestCase):
                 directory,
                 "--edit-mode",
                 "diff",
-                "Make a change.",
             ]
-            with (
-                patch.object(sys, "argv", argv),
-                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
-                patch(
-                    "coding_assistant.openrouter_client.urlopen", side_effect=responses
-                ),
-                patch("builtins.input", return_value="y") as confirm,
-                redirect_stdout(StringIO()),
-                redirect_stderr(stderr),
-            ):
-                self.assertEqual(main(), 1)
-            self.assertEqual(target.read_bytes(), b"original\n")
-        confirm.assert_not_called()
-        self.assertIn("Diff not applied.", stderr.getvalue())
-        self.assertIn("patch does not apply", stderr.getvalue())
+            for debug in (False, True):
+                with self.subTest(debug=debug):
+                    responses = (
+                        self.tool_response("read_file", {"path": "converter.py"}),
+                        self.tool_response("propose_diff", {"path": "converter.py", "diff": diff}),
+                        self.completion(content="Finished."),
+                    )
+                    options = ["--debug-diffs"] if debug else []
+                    stderr = StringIO()
+                    with (
+                        patch.object(sys, "argv", [*base_args, *options, "Make a change."]),
+                        patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                        patch(
+                            "coding_assistant.openrouter_client.urlopen", side_effect=responses
+                        ),
+                        patch("builtins.input", return_value="y") as confirm,
+                        redirect_stdout(StringIO()),
+                        redirect_stderr(stderr),
+                    ):
+                        self.assertEqual(main(), 1)
+                    self.assertEqual(target.read_bytes(), b"original\n")
+                    confirm.assert_not_called()
+                    output = stderr.getvalue()
+                    self.assertIn("Diff not applied.", output)
+                    self.assertIn("patch does not apply", output)
+                    self.assertEqual(f"Rejected diff for 'converter.py' (escaped): {diff!r}" in output, debug)
 
     def test_cli_reports_when_the_model_call_limit_is_reached(self) -> None:
         """Keep asking for a workspace tool until the harness reaches its limit.

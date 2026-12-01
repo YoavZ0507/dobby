@@ -184,6 +184,27 @@ class WorkspaceTests(unittest.TestCase):
             self.workspace.apply_diff("demo.py", diff, {path: content})
         self.assertEqual(target.read_bytes(), content)
 
+    def test_diff_diagnoses_invalid_unified_diff_formats(self) -> None:
+        """Submit malformed diff variants against a valid file snapshot.
+        Verify each diagnostic and preserve the original file.
+        """
+        filename = "demo.py"
+        original = b"before\n"
+        self.workspace.write_file(filename, original.decode())
+        target, _, _ = self.workspace.read_file_version(filename)
+        diff = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-before\n+after\n"
+        for rejected, error in (
+            ("*** Begin Patch\n*** Update File: demo.py\n@@\n-before\n+after\n", "remove the"),
+            (diff.replace("\n", "\\n"), "actual line breaks"),
+            (diff.split("\n", 2)[-1], "Missing consecutive file headers"),
+            (diff.replace("@@ -1 +1 @@\n", ""), "Missing hunk header"),
+            (diff.replace("@@ -1 +1 @@", "@@"), "Line 3: invalid hunk header"),
+        ):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(ValueError, error):
+                    self.workspace.apply_diff(filename, rejected, {target: original})
+                self.assertEqual(target.read_bytes(), original)
+
     def test_diff_rejects_a_patch_targeting_more_than_one_file(self) -> None:
         """Propose changes to the requested file and another file.
         Verify that both files keep their original content.

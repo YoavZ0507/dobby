@@ -266,7 +266,10 @@ class HarnessTests(unittest.TestCase):
 
         read_reply = model.requests[1][1][-1]
         self.assertEqual(read_reply.tool_call_id, "call-read")
-        self.assertEqual(json.loads(read_reply.content), {"content": DEMO_SOURCE})
+        self.assertEqual(
+            json.loads(read_reply.content),
+            {"content": DEMO_SOURCE, "ends_with_newline": True},
+        )
         self.assertEqual(self.workspace.read_file("converter.py"), updated)
 
     def test_read_tracks_the_exact_bytes_of_the_target_file(self) -> None:
@@ -281,7 +284,7 @@ class HarnessTests(unittest.TestCase):
 
         self.assertEqual(
             _run_tool(self.workspace, read, [], file_versions),
-            {"content": "# converter\n"},
+            {"content": "# converter\n", "ends_with_newline": True},
         )
         self.assertEqual(file_versions, {target: original})
 
@@ -307,7 +310,7 @@ class HarnessTests(unittest.TestCase):
 
         self.assertEqual(
             _run_tool(self.workspace, reread, [], file_versions),
-            {"content": "second\n"},
+            {"content": "second\n", "ends_with_newline": True},
         )
         self.assertEqual(file_versions, {target: b"second\n"})
 
@@ -349,9 +352,11 @@ class HarnessTests(unittest.TestCase):
         propose = ToolCall(
             "preview", "propose_diff", {"path": "converter.py", "diff": diff}
         )
+        repeated = ToolCall("repeated", malformed.name, malformed.arguments)
         model = ScriptedModel(
             Message("assistant", tool_calls=(read,)),
             Message("assistant", tool_calls=(malformed,)),
+            Message("assistant", tool_calls=(repeated,)),
             Message("assistant", tool_calls=(propose,)),
             Message("assistant", "Proposed a more precise conversion."),
         )
@@ -371,13 +376,21 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(model.requests[1][1][-1].content),
-            {"content": "KM_TO_MI = 0.621371\n"},
+            {"content": "KM_TO_MI = 0.621371\n", "ends_with_newline": True},
         )
         preview.assert_called_once_with("converter.py", diff)
         error_reply = model.requests[2][1][-1]
         self.assertEqual(error_reply.tool_call_id, "malformed")
-        self.assertIn("corrupt patch", json.loads(error_reply.content)["error"])
-        tool_reply = model.requests[3][1][-1]
+        error_result = json.loads(error_reply.content)
+        self.assertEqual(error_result["path"], "converter.py")
+        self.assertIn("Line 3: hunk header declares 1 old and 2 new lines", error_result["error"])
+        self.assertIn("contains 1 old and 1 new lines", error_result["error"])
+        self.assertNotIn("already rejected", error_result["error"])
+        repeat_reply = model.requests[3][1][-1]
+        self.assertEqual(repeat_reply.tool_call_id, "repeated")
+        self.assertIn("This exact diff was already rejected", json.loads(repeat_reply.content)["error"])
+        self.assertNotIn("rejected_diff", json.loads(repeat_reply.content))
+        tool_reply = model.requests[4][1][-1]
         self.assertEqual(tool_reply.tool_call_id, "preview")
         self.assertEqual(
             json.loads(tool_reply.content), {"path": "converter.py", "previewed": True}
@@ -439,14 +452,15 @@ class HarnessTests(unittest.TestCase):
         path = "converter.py"
         self.workspace.write_file(path, "# converter\n\nvalue = 1\n")
         last_line = {"line_number": 3, "text": "value = 1"}
+        metadata = {"path": path, "total_lines": 3, "ends_with_newline": True}
         invalid_range = {"error": "Line range must satisfy 1 <= start_line <= end_line"}
         requests = (
             (
                 "range", path, 2, 10,
-                {"path": path, "lines": [{"line_number": 2, "text": ""}, last_line]},
+                {**metadata, "lines": [{"line_number": 2, "text": ""}, last_line]},
             ),
-            ("single", path, 3, 3, {"path": path, "lines": [last_line]}),
-            ("past-eof", path, 4, 5, {"path": path, "lines": []}),
+            ("single", path, 3, 3, {**metadata, "lines": [last_line]}),
+            ("past-eof", path, 4, 5, {**metadata, "lines": []}),
             ("zero", path, 0, 2, invalid_range),
             ("reversed", path, 3, 2, invalid_range),
             ("bool", path, True, 2, {"error": "start_line must be an integer"}),
@@ -490,6 +504,72 @@ class HarnessTests(unittest.TestCase):
         preview.assert_called_once_with(path, diff)
         self.assertTrue(result.diff_applied)
         self.assertEqual(self.workspace.read_file(path), "# converter\n\nvalue = 2\n")
+
+    def test_diff_explains_missing_final_newline_before_approval(self) -> None:
+        """Read a file without a final newline and retry a rejected diff.
+        Verify the proven diagnostic and approve only the original corrected proposal.
+        """
+        path = "program.py"
+        original = "# header\nvalue = 1"
+        self.workspace.write_file(path, original)
+        diff = (
+            "--- a/program.py\n+++ b/program.py\n@@ -1,2 +1,2 @@\n"
+            " # header\n-value = 1\n+value = 2\n"
+        )
+        marker = r"\ No newline at end of file"
+        fixed = diff.replace("-value = 1\n", f"-value = 1\n{marker}\n")
+        proposals = (
+            ("unrelated-mismatch", diff.replace(" # header", " # different")),
+            ("missing-marker", diff),
+            ("fixed", fixed),
+        )
+        read_file = ToolCall("file", "read_file", {"path": path})
+        read_lines = ToolCall("lines", "read_lines", {
+            "path": path, "start_line": 2, "end_line": 2,
+        })
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(read_file, read_lines)),
+            *(
+                Message("assistant", tool_calls=(
+                    ToolCall(call_id, "propose_diff", {"path": path, "diff": patch}),
+                ))
+                for call_id, patch in proposals
+            ),
+            Message("assistant", "Updated the value."),
+        )
+
+        def approve(_path: str, _patch: str) -> bool:
+            """Check that the file remains unchanged while its diff is shown.
+            Approve only after verifying the original content is still present.
+            """
+            self.assertEqual(self.workspace.read_file(path), original)
+            return True
+
+        preview = Mock(side_effect=approve)
+        result = run_harness(
+            self.workspace, "test-model", "Set value to 2.", model, on_diff_preview=preview
+        )
+
+        full, numbered = model.requests[1][1][-2:]
+        self.assertEqual(
+            json.loads(full.content), {"content": original, "ends_with_newline": False}
+        )
+        self.assertEqual(
+            json.loads(numbered.content),
+            {
+                "path": path, "ends_with_newline": False, "total_lines": 2,
+                "lines": [{"line_number": 2, "text": "value = 1"}],
+            },
+        )
+        unrelated = json.loads(model.requests[2][1][-1].content)
+        self.assertIn("patch does not apply", unrelated["error"])
+        self.assertNotIn(marker, unrelated["error"])
+        error = json.loads(model.requests[3][1][-1].content)
+        self.assertEqual(error["path"], path)
+        self.assertIn(marker, error["error"])
+        preview.assert_called_once_with(path, fixed)
+        self.assertTrue(result.diff_applied)
+        self.assertEqual(self.workspace.read_file(path), "# header\nvalue = 2\n")
 
     def test_preview_mode_rejects_blank_proposals_and_unavailable_tools(self) -> None:
         """Send a blank patch and request tools outside the preview tool list.

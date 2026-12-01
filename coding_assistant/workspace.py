@@ -3,10 +3,12 @@
 import base64
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,6 +19,12 @@ _DISCOVERY_EXCLUSIONS = (
     "!{.env*,secrets.*,credentials.*,id_rsa,id_ed25519,*.pem,*.key,*.p12,*.pfx,*.keystore}",
     "!{*.pyc,*.pyo,*.min.js,*.min.css,*.map}",
 )
+
+_HUNK_HEADER = re.compile(
+    r"@@ -(?P<old_start>[0-9]+)(?:,(?P<old_count>[0-9]+))? "
+    r"\+[0-9]+(?:,(?P<new_count>[0-9]+))? @@(?:[ \t].*)?"
+)
+_NO_NEWLINE_MARKER = r"\ No newline at end of file"
 
 _UNITTEST_RUNNER = """\
 import io
@@ -56,6 +64,77 @@ def _git_apply(directory: Path, patch: bytes, *options: str) -> bytes:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(detail or "Git could not apply the diff")
     return result.stdout
+
+
+def _diff_format_issue(diff: str) -> str | None:
+    """Diagnose recognizable format mistakes after Git rejects a patch.
+    Leave other rejections to Git so its full parser remains authoritative.
+    """
+    if diff.lstrip().startswith("*** Begin Patch"):
+        return "Line 1: remove the *** Begin Patch wrapper and use a Git unified diff."
+    if "\n" not in diff.rstrip("\r\n") and "\\n" in diff:
+        return r"Line 1: use actual line breaks in the diff, not literal \n sequences."
+
+    lines = diff.splitlines()
+    if not any(
+        old.startswith("--- ") and new.startswith("+++ ")
+        for old, new in pairwise(lines)
+    ):
+        return "Missing consecutive file headers: use --- a/<path> followed by +++ b/<path>."
+
+    hunk_starts = [index for index, line in enumerate(lines) if line.startswith("@@")]
+    if not hunk_starts:
+        return "Missing hunk header: use @@ -old_start,old_count +new_start,new_count @@."
+    for start, end in zip(hunk_starts, [*hunk_starts[1:], len(lines)], strict=True):
+        header = _HUNK_HEADER.fullmatch(lines[start])
+        if header is None:
+            return (
+                f"Line {start + 1}: invalid hunk header. "
+                "Use @@ -old_start,old_count +new_start,new_count @@ with real line ranges."
+            )
+        old_count = new_count = 0
+        for line in lines[start + 1 : end]:
+            if line == _NO_NEWLINE_MARKER:
+                continue
+            if not line.startswith((" ", "-", "+")):
+                break
+            old_count += int(line[0] != "+")
+            new_count += int(line[0] != "-")
+        old_range = int(header["old_count"] or 1)
+        new_range = int(header["new_count"] or 1)
+        if (old_count, new_count) != (old_range, new_range):
+            return (
+                f"Line {start + 1}: hunk header declares {old_range} old and {new_range} new "
+                f"lines, but the hunk contains {old_count} old and {new_count} new lines. "
+                "Count context lines on both sides and use the entire hunk in the diff."
+            )
+    return None
+
+
+def _diff_with_old_eof_marker(diff: str, original: bytes) -> bytes | None:
+    """Build a diagnostic candidate when a hunk includes an unterminated old line.
+    Match the original final line exactly and leave the proposed edit untouched.
+    """
+    if not original or original.endswith(b"\n"):
+        return None
+    old_eof = original.count(b"\n") + 1
+    last_line = original.rsplit(b"\n", 1)[-1]
+    lines = (diff if diff.endswith("\n") else diff + "\n").split("\n")
+    old_line = 0
+    for index, line in enumerate(lines[:-1]):
+        if line.startswith("@@"):
+            header = _HUNK_HEADER.fullmatch(line)
+            old_line = int(header["old_start"]) if header else 0
+        elif old_line and line.startswith((" ", "-")):
+            if (
+                old_line == old_eof
+                and line[1:].encode("utf-8") == last_line
+                and lines[index + 1] != _NO_NEWLINE_MARKER
+            ):
+                lines.insert(index + 1, _NO_NEWLINE_MARKER)
+                return "\n".join(lines).encode("utf-8")
+            old_line += 1
+    return None
 
 
 class Workspace:
@@ -190,7 +269,13 @@ class Workspace:
         patch = (diff if diff.endswith("\n") else diff + "\n").encode("utf-8")
         with TemporaryDirectory() as directory:
             staging = Path(directory).resolve()
-            stats = _git_apply(staging, patch, "--numstat", "--summary", "-z")
+            try:
+                stats = _git_apply(staging, patch, "--numstat", "--summary", "-z")
+            except ValueError as error:
+                detail = _diff_format_issue(diff)
+                if detail is not None:
+                    raise ValueError(detail) from error
+                raise
             fields = stats.removesuffix(b"\0").split(b"\t", 2)
             if (
                 len(fields) != 3
@@ -204,7 +289,22 @@ class Workspace:
             staged_file = staging / relative
             staged_file.parent.mkdir(parents=True, exist_ok=True)
             staged_file.write_bytes(expected)
-            _git_apply(staging, patch)
+            try:
+                _git_apply(staging, patch)
+            except ValueError as error:
+                candidate = _diff_with_old_eof_marker(diff, expected)
+                if candidate is not None:
+                    try:
+                        _git_apply(staging, candidate, "--check")
+                    except ValueError:
+                        pass
+                    else:
+                        raise ValueError(
+                            "The original file's last line has no trailing newline. "
+                            f"Add `{_NO_NEWLINE_MARKER}` immediately after its old-side "
+                            "line in the diff and resubmit."
+                        ) from error
+                raise
             updated = staged_file.read_bytes()
 
         if on_preview is not None:

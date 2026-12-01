@@ -28,7 +28,7 @@ class ToolDefinition(TypedDict):
 
 READ_FILE_TOOL: ToolDefinition = {
     "name": "read_file",
-    "description": "Read an existing UTF-8 file in the workspace.",
+    "description": "Read a UTF-8 workspace file and report whether its final line ends in LF.",
     "parameters": {
         "type": "object",
         "properties": {"path": {"type": "string"}},
@@ -52,7 +52,7 @@ READ_LINES_TOOL: ToolDefinition = {
     "name": "read_lines",
     "description": (
         "Read a range of lines from a UTF-8 workspace file. Line numbers start at 1 "
-        "and both endpoints are inclusive. Returns only lines that exist."
+        "and both endpoints are inclusive. Also returns total_lines and ends_with_newline."
     ),
     "parameters": {
         "type": "object",
@@ -121,7 +121,24 @@ DIFF_TOOLS: tuple[ToolDefinition, ...] = (
     SEARCH_LINES_TOOL,
     {
         "name": "propose_diff",
-        "description": "Preview a unified diff for one existing file and apply it with user approval.",
+        "description": (
+            "Propose a Git unified diff for one existing workspace file read in this run. "
+            "The path and both file headers must refer to that file. Send plain diff text "
+            "with real line breaks, --- a/<path> and +++ b/<path> headers, and complete "
+            "@@ -old_start,old_count +new_start,new_count @@ hunk headers. Use a leading "
+            "space for unchanged context, - for removals and + for additions. Count context "
+            "on both sides. Old lines must match the version you read, including whitespace. "
+            "Use ends_with_newline from the read result. If an included final line has no "
+            "newline, put \\ No newline at end of file immediately after that line on the "
+            "affected side. The harness validates the entire diff before seeking user approval. "
+            "Example replacing a one-line file whose old line lacks a final newline:\n"
+            "--- a/example.py\n"
+            "+++ b/example.py\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-value = 1\n"
+            "\\ No newline at end of file\n"
+            "+value = 2\n"
+        ),
         "parameters": {
             "type": "object",
             "properties": {"path": {"type": "string"}, "diff": {"type": "string"}},
@@ -272,6 +289,7 @@ def run_harness(
     messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[TestRun] = []
     file_versions: dict[Path, bytes] = {}
+    rejected_diffs: set[tuple[str, str]] = set()
     diff_applied = False
     suite_edit_applied = False
     calls_made = 0
@@ -379,10 +397,26 @@ def run_harness(
                 TimeoutExpired,
             ) as error:
                 result = {"error": str(error)}
+                if call.name == "propose_diff" and on_diff_preview is not None:
+                    path = call.arguments.get("path")
+                    diff = call.arguments.get("diff")
+                    if isinstance(path, str):
+                        result["path"] = path
+                        if isinstance(diff, str):
+                            proposal = (path, diff)
+                            if proposal in rejected_diffs:
+                                result["error"] = (
+                                    f"{error} This exact diff was already rejected. "
+                                    "Correct it before retrying."
+                                )
+                            rejected_diffs.add(proposal)
                 tool_content = json.dumps(result)
             if call.name == "propose_diff" and on_diff_preview is not None:
                 diff_applied = diff_applied or result.get("applied") is True
                 if on_diff_result is not None:
+                    rejected_diff = call.arguments.get("diff")
+                    if "error" in result and isinstance(rejected_diff, str):
+                        result["rejected_diff"] = rejected_diff
                     on_diff_result(result)
                 if result.get("applied") is False:
                     summary = RunSummary(max_turns, calls_made, "User declined the change")
@@ -441,7 +475,7 @@ def _run_tool(
     if call.name == "read_file":
         target, content, text = workspace.read_file_version(path)
         file_versions[target] = content
-        return {"content": text}
+        return {"content": text, "ends_with_newline": content.endswith(b"\n")}
     if call.name == "read_lines":
         start = cast(int, call.arguments["start_line"])
         end = cast(int, call.arguments["end_line"])
@@ -456,6 +490,8 @@ def _run_tool(
             file_versions[target] = content
         return {
             "path": path,
+            "total_lines": len(lines),
+            "ends_with_newline": content.endswith(b"\n"),
             "lines": [
                 {"line_number": number, "text": line}
                 for number, line in enumerate(selected, start)

@@ -36,7 +36,7 @@ def _confirm_diff(path: str, diff: str) -> bool:
         return False
 
 
-def _print_diff_result(result: Mapping[str, object]) -> None:
+def _print_diff_result(result: Mapping[str, object], *, debug: bool = False) -> None:
     """Print the recorded outcome of a proposed edit.
     Show validation and application errors directly to the user.
     """
@@ -44,6 +44,12 @@ def _print_diff_result(result: Mapping[str, object]) -> None:
         print(f"Applied changes to {result['path']}")
     elif "error" in result:
         print(f"Diff not applied. {result['error']}", file=sys.stderr)
+        if debug and "rejected_diff" in result:
+            print(
+                f"Rejected diff for {result.get('path')!r} (escaped): "
+                f"{result['rejected_diff']!r}",
+                file=sys.stderr,
+            )
     elif "reason" in result:
         print(f"Diff not applied. {result['reason']}")
 
@@ -183,6 +189,11 @@ def main() -> int:
         help="Maximum model calls for the run (default: %(default)s).",
     )
     parser.add_argument(
+        "--debug-diffs",
+        action="store_true",
+        help="Print rejected diff text and its validation error in the terminal.",
+    )
+    parser.add_argument(
         "prompt", nargs="?", help="What you want the assistant to build or change."
     )
     args = parser.parse_args()
@@ -278,7 +289,9 @@ def _run_command(
                 model_client,
                 max_turns=args.max_model_calls,
                 on_diff_preview=_confirm_diff if diff_mode else None,
-                on_diff_result=_print_diff_result if diff_mode else None,
+                on_diff_result=partial(_print_diff_result, debug=args.debug_diffs)
+                if diff_mode
+                else None,
                 trace=trace,
                 run_suite=partial(run_test_suite, workspace, suite)
                 if suite is not None
