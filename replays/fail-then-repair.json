@@ -2,7 +2,7 @@
   "replies": [
     {
       "tool_calls": [
-        {"id": "read-1", "name": "read_file", "arguments": {"path": "converter.py"}}
+        {"id": "read-1", "name": "read_file", "arguments": {"path": "distance_conversion.py"}}
       ]
     },
     {
@@ -11,8 +11,8 @@
           "id": "break-1",
           "name": "propose_diff",
           "arguments": {
-            "path": "converter.py",
-            "diff": "--- a/converter.py\n+++ b/converter.py\n@@ -25,4 +25,4 @@\n     \"\"\"Convert a finite number of kilometers to miles.\"\"\"\n     if not math.isfinite(kilometers):\n         raise ValueError(\"distance must be a finite number\")\n-    return kilometers * KM_TO_MI\n+    return 0.0\n"
+            "path": "distance_conversion.py",
+            "diff": "--- a/distance_conversion.py\n+++ b/distance_conversion.py\n@@ -10,4 +10,4 @@\n def km_to_mi(kilometers: float) -> float:\n     \"\"\"Convert a finite number of kilometers to miles.\"\"\"\n-    if not math.isfinite(kilometers):\n+    if math.isfinite(kilometers):\n         raise ValueError(\"distance must be a finite number\")\n"
           }
         }
       ]
@@ -20,10 +20,10 @@
     {
       "expect_tool_result": {
         "tool_call_id": "break-1",
-        "result": {"applied": true, "tests": {"returncode": 1, "passed": 2, "failed": 3}}
+        "result": {"applied": true, "tests": {"returncode": 1, "passed": 3, "failed": 3}}
       },
       "tool_calls": [
-        {"id": "read-2", "name": "read_file", "arguments": {"path": "converter.py"}}
+        {"id": "read-2", "name": "read_file", "arguments": {"path": "distance_conversion.py"}}
       ]
     },
     {
@@ -32,8 +32,8 @@
           "id": "repair-1",
           "name": "propose_diff",
           "arguments": {
-            "path": "converter.py",
-            "diff": "--- a/converter.py\n+++ b/converter.py\n@@ -25,4 +25,4 @@\n     \"\"\"Convert a finite number of kilometers to miles.\"\"\"\n     if not math.isfinite(kilometers):\n         raise ValueError(\"distance must be a finite number\")\n-    return 0.0\n+    return kilometers * KM_TO_MI\n"
+            "path": "distance_conversion.py",
+            "diff": "--- a/distance_conversion.py\n+++ b/distance_conversion.py\n@@ -10,4 +10,4 @@\n def km_to_mi(kilometers: float) -> float:\n     \"\"\"Convert a finite number of kilometers to miles.\"\"\"\n-    if math.isfinite(kilometers):\n+    if not math.isfinite(kilometers):\n         raise ValueError(\"distance must be a finite number\")\n"
           }
         }
       ]
@@ -41,9 +41,9 @@
     {
       "expect_tool_result": {
         "tool_call_id": "repair-1",
-        "result": {"applied": true, "tests": {"returncode": 0, "passed": 5, "failed": 0}}
+        "result": {"applied": true, "tests": {"returncode": 0, "passed": 6, "failed": 0}}
       },
-      "content": "Replay complete. The first edit failed verification and the approved repair passed all five tests."
+      "content": "Replay complete. The first edit failed verification and the approved repair passed all six tests."
     }
   ]
 }

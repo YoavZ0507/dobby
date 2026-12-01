@@ -79,6 +79,7 @@ class CliFormatTests(unittest.TestCase):
             model,
             prompt,
             make_client.return_value,
+            max_turns=10,
             on_diff_preview=None,
             on_diff_result=None,
             trace=None,
@@ -160,6 +161,21 @@ class CliFormatTests(unittest.TestCase):
             ["--model", "test-model", " "],
             "prompt must be non-empty",
         )
+
+    def test_rejects_invalid_model_call_limits(self) -> None:
+        """Pass invalid limits at the CLI entry point.
+        Verify that nonpositive and noninteger values produce usage errors.
+        """
+        for value, error in (
+            ("0", "--max-model-calls must be a positive integer"),
+            ("-1", "--max-model-calls must be a positive integer"),
+            ("1.5", "argument --max-model-calls: invalid int value"),
+        ):
+            with self.subTest(value=value):
+                self.assert_usage_error(
+                    ["--model", "test-model", "--max-model-calls", value, "Read a file."],
+                    error,
+                )
 
     def test_rejects_invalid_workspace(self) -> None:
         with TemporaryDirectory() as directory:
@@ -476,21 +492,28 @@ class ConverterTests(unittest.TestCase):
                     self.assertEqual(main(), status)
 
                 confirm_input.assert_called_once()
-                tool_result = json.loads(send.call_args.args[0].data)["messages"][-1]
-                self.assertIs(
-                    json.loads(tool_result["content"])["applied"], status == 0
+                if status == 0:
+                    self.assertEqual(send.call_count, 3)
+                    tool_result = json.loads(send.call_args.args[0].data)["messages"][-1]
+                    self.assertIs(json.loads(tool_result["content"])["applied"], True)
+                else:
+                    self.assertEqual(send.call_count, 2)
+                final_response, calls_made, reason, tokens = (
+                    ("Finished.\n", 3, "Model returned a final response", 842)
+                    if status == 0
+                    else ("", 2, "User declined the change", 608)
                 )
                 self.assertEqual(target.read_bytes(), expected)
                 self.assertEqual(
                     stdout.getvalue(),
                     preview
-                    + f"{outcome}\nFinished.\n\nRun summary\n  Model call limit: 10\n"
-                    "  Model calls made: 3\n  Stop reason: Model returned a final response\n"
-                    "\nRun metrics\n  Output tokens: 842\n"
+                    + f"{outcome}\n{final_response}\nRun summary\n  Model call limit: 10\n"
+                    f"  Model calls made: {calls_made}\n  Stop reason: {reason}\n"
+                    f"\nRun metrics\n  Output tokens: {tokens}\n"
                     "  Elapsed time: 4.27 s\n  Cost: $0.00\n",
                 )
 
-    def test_cli_explains_why_an_approved_patch_did_not_apply(self) -> None:
+    def test_cli_explains_why_a_patch_was_rejected_before_approval(self) -> None:
         """Send a patch whose context does not match the target file.
         Check that the CLI reports the rejection independently of the model.
         """
@@ -520,52 +543,51 @@ class ConverterTests(unittest.TestCase):
                 patch(
                     "coding_assistant.openrouter_client.urlopen", side_effect=responses
                 ),
-                patch("builtins.input", return_value="y"),
+                patch("builtins.input", return_value="y") as confirm,
                 redirect_stdout(StringIO()),
                 redirect_stderr(stderr),
             ):
                 self.assertEqual(main(), 1)
             self.assertEqual(target.read_bytes(), b"original\n")
+        confirm.assert_not_called()
         self.assertIn("Diff not applied.", stderr.getvalue())
         self.assertIn("patch does not apply", stderr.getvalue())
 
     def test_cli_reports_when_the_model_call_limit_is_reached(self) -> None:
         """Keep asking for a workspace tool until the harness reaches its limit.
-        Verify the displayed reason, call count, and failure exit status.
+        Verify default and explicit limits, call counts, and failure exit status.
         """
-        stdout = StringIO()
-        stderr = StringIO()
-        responses = [
-            self.tool_response("read_file", {"path": "missing.py"}) for _ in range(10)
-        ]
         with TemporaryDirectory() as directory:
-            argv = [
-                "dobby",
-                "--model",
-                "test-model",
-                "--workspace",
-                directory,
-                "Read a file.",
-            ]
-            with (
-                patch.object(sys, "argv", argv),
-                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
-                patch(
-                    "coding_assistant.openrouter_client.urlopen", side_effect=responses
-                ) as send,
-                redirect_stdout(stdout),
-                redirect_stderr(stderr),
-                self.assertRaises(SystemExit) as error,
-            ):
-                main()
+            for options, limit in (([], 10), (["--max-model-calls", "15"], 15)):
+                with self.subTest(limit=limit):
+                    stdout = StringIO()
+                    responses = [
+                        self.tool_response("read_file", {"path": "missing.py"})
+                        for _ in range(limit)
+                    ]
+                    argv = [
+                        "dobby", "--model", "test-model", "--workspace", directory,
+                        *options, "Read a file.",
+                    ]
+                    with (
+                        patch.object(sys, "argv", argv),
+                        patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                        patch(
+                            "coding_assistant.openrouter_client.urlopen", side_effect=responses
+                        ) as send,
+                        redirect_stdout(stdout),
+                        redirect_stderr(StringIO()),
+                        self.assertRaises(SystemExit) as error,
+                    ):
+                        main()
 
-        self.assertEqual(error.exception.code, 1)
-        self.assertEqual(send.call_count, 10)
-        self.assertIn(
-            "Run summary\n  Model call limit: 10\n  Model calls made: 10\n"
-            "  Stop reason: Model call limit reached\n\nRun metrics\n",
-            stdout.getvalue(),
-        )
+                    self.assertEqual(error.exception.code, 1)
+                    self.assertEqual(send.call_count, limit)
+                    self.assertIn(
+                        f"Run summary\n  Model call limit: {limit}\n  Model calls made: {limit}\n"
+                        "  Stop reason: Model call limit reached\n\nRun metrics\n",
+                        stdout.getvalue(),
+                    )
 
     def test_agent_reports_unverified_edits_and_uses_the_frozen_suite(self) -> None:
         """Return a failed-to-start test run after a model edit.

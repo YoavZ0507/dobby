@@ -77,19 +77,19 @@ class ReplayTests(unittest.TestCase):
         """Use the bundled replay, real file edits, and simulated suite outcomes.
         Keep OpenRouter and Respan unused even when both keys are set.
         """
-        source = (PROJECT / "demo/converter.py").read_bytes()
+        source = (PROJECT / "demo/distance_conversion.py").read_bytes()
         stdout = StringIO()
         with TemporaryDirectory() as directory:
-            target = Path(directory) / "converter.py"
+            target = Path(directory) / "distance_conversion.py"
             target.write_bytes(source)
 
             def run_suite(workspace: Path, _suite: Path) -> SuiteResult:
                 """Check the converter on disk at the time the suite runs.
                 Return the corresponding simulated test outcome.
                 """
-                if b"return 0.0" in (workspace / target.name).read_bytes():
-                    return SuiteResult(("docker", "run"), 30, 1, passed=2, failed=3)
-                return SuiteResult(("docker", "run"), 30, 0, passed=5, failed=0)
+                if b"if math.isfinite(kilometers):" in (workspace / target.name).read_bytes():
+                    return SuiteResult(("docker", "run"), 30, 1, passed=3, failed=3)
+                return SuiteResult(("docker", "run"), 30, 0, passed=6, failed=0)
 
             argv = [
                 "dobby",
@@ -98,7 +98,7 @@ class ReplayTests(unittest.TestCase):
                 "--workspace",
                 directory,
                 "--test-suite",
-                str(PROJECT / "verification/converter"),
+                str(PROJECT / "verification/replay"),
                 "--edit-mode",
                 "diff",
                 "Fix the converter.",
@@ -127,5 +127,5 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(approve.call_count, 2)
         openrouter.assert_not_called()
         respan.assert_not_called()
-        self.assertIn("Passed: 2\nFailed: 3", stdout.getvalue())
-        self.assertIn("Passed: 5\nFailed: 0", stdout.getvalue())
+        self.assertIn("Passed: 3\nFailed: 3", stdout.getvalue())
+        self.assertIn("Passed: 6\nFailed: 0", stdout.getvalue())

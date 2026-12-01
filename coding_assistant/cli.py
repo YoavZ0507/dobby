@@ -176,9 +176,19 @@ def main() -> int:
         help="Write full files or preview and approve a unified diff. Defaults to full.",
     )
     parser.add_argument(
+        "--max-model-calls",
+        type=int,
+        default=DEFAULT_MODEL_CALL_LIMIT,
+        metavar="N",
+        help="Maximum model calls for the run (default: %(default)s).",
+    )
+    parser.add_argument(
         "prompt", nargs="?", help="What you want the assistant to build or change."
     )
     args = parser.parse_args()
+
+    if args.max_model_calls < 1:
+        parser.error("--max-model-calls must be a positive integer")
 
     if args.test_only:
         if args.test_suite is None:
@@ -266,6 +276,7 @@ def _run_command(
                 model_id,
                 args.prompt,
                 model_client,
+                max_turns=args.max_model_calls,
                 on_diff_preview=_confirm_diff if diff_mode else None,
                 on_diff_result=_print_diff_result if diff_mode else None,
                 trace=trace,
@@ -273,7 +284,7 @@ def _run_command(
                 if suite is not None
                 else None,
             )
-        if replay is not None and not replay.finished:
+        if replay is not None and not replay.finished and not result.diff_declined:
             reason = "The harness finished before consuming every replay step"
             raise HarnessRunError(
                 reason,
@@ -292,7 +303,7 @@ def _run_command(
         summary = (
             error.summary
             if isinstance(error, HarnessRunError)
-            else RunSummary(DEFAULT_MODEL_CALL_LIMIT, 0, str(error))
+            else RunSummary(args.max_model_calls, 0, str(error))
         )
         _print_run_summary(summary)
         _print_run_metrics(client, elapsed)
@@ -307,12 +318,12 @@ def _run_command(
             if last_test.unverified_reason
             else "Verification: tests failed."
         )
-    else:
+    elif result.response:
         print(result.response)
     _print_test_runs(result.test_runs)
     _print_run_summary(result.summary)
     _print_run_metrics(client, elapsed)
 
-    if diff_mode and not result.diff_applied:
+    if result.diff_declined or (diff_mode and not result.diff_applied):
         return 1
     return int(suite_failed or bool(last_test and last_test.returncode))

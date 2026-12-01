@@ -153,7 +153,9 @@ DIFF_SYSTEM_PROMPT = (
     "Read the file the developer wants to edit with read_file or read_lines. "
     "Send the requested changes as a unified diff in a propose_diff tool call. "
     "Use a/ and b/ in the file headers and include hunk context, without Markdown fences. "
-    "The tool previews the change before seeking approval. Summarize the actual tool result. "
+    "The tool validates the diff before previewing it and requesting approval. "
+    "If validation fails, fix the reported error before proposing another diff. "
+    "Summarize the actual tool result. "
     "If the user declines, finish without proposing another change."
 )
 
@@ -207,6 +209,7 @@ class HarnessResult:
     test_runs: tuple[TestRun, ...]
     summary: RunSummary
     diff_applied: bool = False
+    diff_declined: bool = False
 
 
 def _available_tools(diff_mode: bool, has_suite: bool) -> tuple[ToolDefinition, ...]:
@@ -271,7 +274,6 @@ def run_harness(
     file_versions: dict[Path, bytes] = {}
     diff_applied = False
     suite_edit_applied = False
-    repair_declined = False
     calls_made = 0
 
     for calls_made in range(1, max_turns + 1):
@@ -304,7 +306,6 @@ def run_harness(
             last_test = test_runs[-1] if test_runs else None
             if (
                 suite_edit_applied
-                and not repair_declined
                 and isinstance(last_test, SuiteResult)
                 and last_test.unverified_reason is None
                 and last_test.failed
@@ -381,9 +382,13 @@ def run_harness(
                 tool_content = json.dumps(result)
             if call.name == "propose_diff" and on_diff_preview is not None:
                 diff_applied = diff_applied or result.get("applied") is True
-                repair_declined = repair_declined or result.get("applied") is False
                 if on_diff_result is not None:
                     on_diff_result(result)
+                if result.get("applied") is False:
+                    summary = RunSummary(max_turns, calls_made, "User declined the change")
+                    return HarnessResult(
+                        "", tuple(test_runs), summary, diff_applied, diff_declined=True
+                    )
             messages.append(Message("tool", tool_content, tool_call_id=call.id))
 
     raise HarnessRunError(
@@ -460,9 +465,10 @@ def _run_tool(
         diff = cast(str, call.arguments["diff"])
         if not path.strip() or not diff.strip():
             raise ValueError("A diff proposal requires a non-empty path and diff")
-        approval = on_diff_preview(path, diff)
+        approval = workspace.apply_diff(
+            path, diff, file_versions, on_preview=on_diff_preview
+        )
         if approval is True:
-            workspace.apply_diff(path, diff, file_versions)
             return {"path": path, "applied": True}
         if approval is False:
             return {

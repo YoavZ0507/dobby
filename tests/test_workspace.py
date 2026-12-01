@@ -152,6 +152,21 @@ class WorkspaceTests(unittest.TestCase):
             self.workspace.apply_diff("demo.py", diff, {path: content})
         self.assertEqual(target.read_bytes(), b"value = 3\n")
 
+        def approve_after_external_edit(_path: str, _diff: str) -> bool:
+            """Simulate another editor saving while approval is pending.
+            Approve the original preview after the file has changed.
+            """
+            self.assertEqual(target.read_bytes(), content)
+            target.write_bytes(b"value = 4\n")
+            return True
+
+        target.write_bytes(content)
+        with self.assertRaisesRegex(ValueError, "File changed since it was read"):
+            self.workspace.apply_diff(
+                "demo.py", diff, {path: content}, on_preview=approve_after_external_edit
+            )
+        self.assertEqual(target.read_bytes(), b"value = 4\n")
+
     def test_diff_leaves_original_intact_when_a_later_hunk_fails(self) -> None:
         """Propose two hunks with one matching and one incompatible.
         Verify that neither changes the original file when the full patch fails.

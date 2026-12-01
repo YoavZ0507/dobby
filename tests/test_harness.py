@@ -109,7 +109,7 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertEqual(test_tool["parameters"]["properties"], {})
 
-    def test_declined_repair_does_not_force_another_repair_turn(self) -> None:
+    def test_declined_repair_stops_pending_tools_and_model_calls(self) -> None:
         """Leave the initial applied edit failing and decline a later patch.
         Check that the harness respects the decision without requesting more calls.
         """
@@ -135,8 +135,9 @@ class HarnessTests(unittest.TestCase):
         model = ScriptedModel(
             *(
                 Message("assistant", tool_calls=(call,))
-                for call in (read, first, reread, repair)
+                for call in (read, first, reread)
             ),
+            Message("assistant", tool_calls=(repair, ToolCall("extra", "run_tests", {}))),
             Message("assistant", "Repair declined."),
         )
         failed = SuiteResult(("docker",), 30, 1, passed=0, failed=1)
@@ -152,7 +153,11 @@ class HarnessTests(unittest.TestCase):
             run_suite=run_suite,
         )
 
-        self.assertEqual(result.summary.model_calls_made, 5)
+        self.assertEqual(result.summary.model_calls_made, 4)
+        self.assertEqual(len(model.requests), 4)
+        self.assertEqual(result.summary.stop_reason, "User declined the change")
+        self.assertTrue(result.diff_declined)
+        self.assertEqual(result.test_runs, (failed,))
         self.assertEqual(self.workspace.read_file("program.py"), "value = 2\n")
         run_suite.assert_called_once_with()
 
@@ -323,8 +328,8 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(file_versions, {target: b"valid\n"})
 
     def test_proposed_diff_reaches_preview_receiver_without_editing_file(self) -> None:
-        """Read a target and receive its proposed patch through the harness.
-        Verify that the receiver gets the original diff and the file stays intact.
+        """Send an invalid diff and then a valid one for the same file.
+        Verify only the valid proposal reaches the preview and neither edits the file.
         """
         target = self.root / "converter.py"
         target.write_bytes(b"KM_TO_MI = 0.621371\n")
@@ -336,11 +341,17 @@ class HarnessTests(unittest.TestCase):
             "+KM_TO_MI = 1 / 1.609344\n"
         )
         read = ToolCall("read", "read_file", {"path": "converter.py"})
+        malformed = ToolCall(
+            "malformed",
+            "propose_diff",
+            {"path": "converter.py", "diff": diff.replace("@@ -1 +1 @@", "@@ -1 +1,2 @@")},
+        )
         propose = ToolCall(
             "preview", "propose_diff", {"path": "converter.py", "diff": diff}
         )
         model = ScriptedModel(
             Message("assistant", tool_calls=(read,)),
+            Message("assistant", tool_calls=(malformed,)),
             Message("assistant", tool_calls=(propose,)),
             Message("assistant", "Proposed a more precise conversion."),
         )
@@ -363,7 +374,10 @@ class HarnessTests(unittest.TestCase):
             {"content": "KM_TO_MI = 0.621371\n"},
         )
         preview.assert_called_once_with("converter.py", diff)
-        tool_reply = model.requests[2][1][-1]
+        error_reply = model.requests[2][1][-1]
+        self.assertEqual(error_reply.tool_call_id, "malformed")
+        self.assertIn("corrupt patch", json.loads(error_reply.content)["error"])
+        tool_reply = model.requests[3][1][-1]
         self.assertEqual(tool_reply.tool_call_id, "preview")
         self.assertEqual(
             json.loads(tool_reply.content), {"path": "converter.py", "previewed": True}

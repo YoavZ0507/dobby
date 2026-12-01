@@ -6,7 +6,7 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -169,10 +169,15 @@ class Workspace:
             file.write(content)
 
     def apply_diff(
-        self, path: str, diff: str, file_versions: Mapping[Path, bytes]
-    ) -> None:
-        """Apply one textual patch to the exact version the model read.
-        Replace the target atomically after validating the complete staged edit.
+        self,
+        path: str,
+        diff: str,
+        file_versions: Mapping[Path, bytes],
+        *,
+        on_preview: Callable[[str, str], bool | None] | None = None,
+    ) -> bool | None:
+        """Validate one textual patch against the exact version the model read.
+        Request approval when configured and replace the target only after approval.
         """
         target = self._resolve_path(path)
         expected = file_versions.get(target)
@@ -202,6 +207,11 @@ class Workspace:
             _git_apply(staging, patch)
             updated = staged_file.read_bytes()
 
+        if on_preview is not None:
+            approval = on_preview(path, diff)
+            if approval is not True:
+                return approval
+
         with TemporaryDirectory(dir=target.parent) as directory:
             replacement = Path(directory) / target.name
             replacement.write_bytes(updated)
@@ -209,6 +219,7 @@ class Workspace:
             if self._resolve_path(path) != target or target.read_bytes() != expected:
                 raise ValueError(f"File changed since it was read ({path})")
             replacement.replace(target)
+        return True
 
     def run_tests(self, path: str | Path) -> subprocess.CompletedProcess[str]:
         """Run unittest on an existing Python file with the workspace as cwd.
