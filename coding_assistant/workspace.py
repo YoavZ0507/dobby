@@ -8,6 +8,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+_DISCOVERY_EXCLUSIONS = (
+    "!.*",
+    "!{node_modules,vendor,venv,site-packages,__pycache__,build,dist,coverage,target}",
+    "!{secrets,credentials,*.egg-info}",
+    "!{.env*,secrets.*,credentials.*,id_rsa,id_ed25519,*.pem,*.key,*.p12,*.pfx,*.keystore}",
+    "!{*.pyc,*.pyo,*.min.js,*.min.css,*.map}",
+)
+
 _UNITTEST_RUNNER = """\
 import io
 import sys
@@ -53,6 +61,38 @@ class Workspace:
         self._root = Path(root).expanduser().resolve()
         if not self._root.is_dir():
             raise NotADirectoryError(self._root)
+
+    def list_files(self) -> list[str]:
+        """List discoverable paths relative to the resolved workspace.
+        Honor workspace ignore files and skip secrets, symlinks and generated files.
+        """
+        command = [
+            "rg",
+            "--files",
+            "--null",
+            "--no-config",
+            "--no-require-git",
+            "--no-ignore-parent",
+            "--no-ignore-global",
+            "--no-ignore-exclude",
+        ]
+        for glob in _DISCOVERY_EXCLUSIONS:
+            command.extend(("--iglob", glob))
+        try:
+            result = subprocess.run(
+                command,
+                cwd=self._root,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError("list_files requires ripgrep (rg) on PATH") from error
+        if result.returncode not in (0, 1):
+            details = result.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(details or "ripgrep could not list workspace files")
+        return sorted(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
 
     def read_file(self, path: str | Path) -> str:
         """Read UTF-8 text from a file inside the workspace.

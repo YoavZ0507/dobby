@@ -218,7 +218,8 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(model_id, "test-model")
         self.assertEqual(first_messages[-1], Message("user", prompt))
         self.assertEqual(
-            {tool["name"] for tool in tools}, {"read_file", "write_file", "run_tests"}
+            {tool["name"] for tool in tools},
+            {"list_files", "read_file", "write_file", "run_tests"},
         )
         write_reply = model.requests[1][1][-1]
         self.assertEqual(write_reply.tool_call_id, "call-write")
@@ -355,7 +356,7 @@ class HarnessTests(unittest.TestCase):
 
         self.assertEqual(
             {tool["name"] for tool in model.requests[0][2]},
-            {"read_file", "propose_diff"},
+            {"list_files", "read_file", "propose_diff"},
         )
         self.assertEqual(
             json.loads(model.requests[1][1][-1].content),
@@ -368,6 +369,31 @@ class HarnessTests(unittest.TestCase):
             json.loads(tool_reply.content), {"path": "converter.py", "previewed": True}
         )
         self.assertEqual(target.read_bytes(), b"KM_TO_MI = 0.621371\n")
+
+    def test_list_files_tool_returns_paths_with_the_original_call_id(self) -> None:
+        """Let a simulated model discover a file in each editing mode.
+        Verify that the model receives relative paths in its tool result.
+        """
+        self.workspace.write_file("converter.py", "# example\n")
+        listing = ToolCall("discover-1", "list_files", {})
+        for preview in (None, Mock()):
+            with self.subTest(diff_mode=preview is not None):
+                model = ScriptedModel(
+                    Message("assistant", tool_calls=(listing,)),
+                    Message("assistant", "Found the converter."),
+                )
+                run_harness(
+                    self.workspace,
+                    "test-model",
+                    "Find the converter.",
+                    model,
+                    on_diff_preview=preview,
+                )
+                tool_reply = model.requests[1][1][-1]
+                self.assertEqual(tool_reply.tool_call_id, "discover-1")
+                self.assertEqual(
+                    json.loads(tool_reply.content), {"files": ["converter.py"]}
+                )
 
     def test_preview_mode_rejects_blank_proposals_and_unavailable_tools(self) -> None:
         """Send a blank patch and request tools outside the preview tool list.

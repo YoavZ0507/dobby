@@ -14,6 +14,38 @@ class WorkspaceTests(unittest.TestCase):
         self.root.mkdir()
         self.workspace = Workspace(self.root)
 
+    def test_list_files_returns_only_discoverable_relative_paths(self) -> None:
+        """List an empty workspace and then a mix of visible and excluded files.
+        Verify sorted relative paths and file names containing whitespace.
+        """
+        self.assertEqual(self.workspace.list_files(), [])
+        for relative in (
+            "z.py",
+            "pkg/a b.py",
+            "notes\ncontinued.txt",
+            ".env",
+            ".git/config",
+            "pkg/credentials.json",
+            "pkg/cert.PEM",
+            "pkg/node_modules/library.js",
+            "pkg/build/generated.py",
+            "project.egg-info/PKG-INFO",
+            "ignored.txt",
+            ".rgignore",
+            ".gitignore",
+        ):
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+        (self.root / ".gitignore").write_text("ignored.txt\n!.env\n", encoding="utf-8")
+        outside = self.parent / "outside.py"
+        outside.touch()
+        (self.root / "symlink.py").symlink_to(outside)
+
+        self.assertEqual(
+            self.workspace.list_files(), ["notes\ncontinued.txt", "pkg/a b.py", "z.py"]
+        )
+
     def test_read_file_returns_utf8_text(self) -> None:
         (self.root / "demo.py").write_text("# קילומטר\n", encoding="utf-8")
 

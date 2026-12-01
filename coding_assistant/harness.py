@@ -37,7 +37,19 @@ READ_FILE_TOOL: ToolDefinition = {
     },
 }
 
+LIST_FILES_TOOL: ToolDefinition = {
+    "name": "list_files",
+    "description": "List the workspace's discoverable file paths relative to its root.",
+    "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
 TOOLS: tuple[ToolDefinition, ...] = (
+    LIST_FILES_TOOL,
     READ_FILE_TOOL,
     {
         "name": "write_file",
@@ -69,6 +81,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
 )
 
 DIFF_TOOLS: tuple[ToolDefinition, ...] = (
+    LIST_FILES_TOOL,
     READ_FILE_TOOL,
     {
         "name": "propose_diff",
@@ -212,6 +225,9 @@ def run_harness(
         )
     else:
         instructions = DIFF_SYSTEM_PROMPT if diff_mode else SYSTEM_PROMPT
+    instructions += (
+        " Use list_files to discover paths when the request does not name them."
+    )
     messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[TestRun] = []
     file_versions: dict[Path, bytes] = {}
@@ -368,6 +384,8 @@ def _run_tool(
 
     if call.name == "run_tests" and run_suite is not None:
         return _run_suite(run_suite, test_runs)
+    if call.name == "list_files":
+        return {"files": workspace.list_files()}
 
     path = cast(str, call.arguments["path"])
     if call.name == "read_file":

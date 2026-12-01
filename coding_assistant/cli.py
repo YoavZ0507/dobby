@@ -18,6 +18,7 @@ from .harness import (
     run_harness,
 )
 from .openrouter_client import OpenRouterClient
+from .replay_client import ReplayClient
 from .respan_tracing import RespanExportError, RespanTrace
 from .suite_runner import SuiteResult, run_test_suite, snapshot_test_suite
 from .workspace import Workspace
@@ -143,7 +144,14 @@ def main() -> int:
         prog="codepilot",
         description="Accept a coding request for a project workspace.",
     )
-    parser.add_argument("--model", help="Model ID to use when running the agent.")
+    model_source = parser.add_mutually_exclusive_group()
+    model_source.add_argument("--model", help="Model ID to use when running the agent.")
+    model_source.add_argument(
+        "--replay",
+        type=Path,
+        metavar="FILE",
+        help="Run with model replies from a local JSON file.",
+    )
     parser.add_argument(
         "--workspace",
         type=Path,
@@ -175,15 +183,17 @@ def main() -> int:
     if args.test_only:
         if args.test_suite is None:
             parser.error("--test-only requires --test-suite")
+        if args.replay is not None:
+            parser.error("--test-only cannot be combined with --replay")
     else:
-        missing = [
-            name
-            for name, value in (("--model", args.model), ("prompt", args.prompt))
-            if value is None
-        ]
+        missing = []
+        if args.model is None and args.replay is None:
+            missing.append("--model")
+        if args.prompt is None:
+            missing.append("prompt")
         if missing:
             parser.error(f"the following arguments are required: {', '.join(missing)}")
-        if not args.model.strip():
+        if args.model is not None and not args.model.strip():
             parser.error("--model must be a non-empty model ID")
         if not args.prompt.strip():
             parser.error("prompt must be non-empty")
@@ -202,14 +212,16 @@ def main() -> int:
     ):
         parser.error("--test-suite must be separate from the editable workspace")
 
-    api_key = os.environ.get("OPENROUTER_API_KEY", "")
-    if not api_key.strip():
+    api_key = os.environ.get("OPENROUTER_API_KEY", "") if args.replay is None else ""
+    if args.replay is None and not api_key.strip():
         parser.exit(1, f"{parser.prog}: error: set OPENROUTER_API_KEY before running\n")
 
     if args.test_suite is not None:
         print(f"Test suite: {args.test_suite}")
 
-    respan_key = os.environ.get("RESPAN_API_KEY", "").strip()
+    respan_key = (
+        os.environ.get("RESPAN_API_KEY", "").strip() if args.replay is None else ""
+    )
     trace = RespanTrace(respan_key) if respan_key else None
     exit_code = 1
     try:
@@ -237,7 +249,12 @@ def _run_command(
     client = None
     started_at = perf_counter()
     try:
-        client = OpenRouterClient(api_key)
+        replay = ReplayClient(args.replay) if args.replay is not None else None
+        if replay is None:
+            client = OpenRouterClient(api_key)
+            model_id, model_client = args.model, client
+        else:
+            model_id, model_client = "replay", replay
         suite_context = (
             snapshot_test_suite(args.test_suite)
             if args.test_suite is not None
@@ -246,15 +263,26 @@ def _run_command(
         with suite_context as suite:
             result = run_harness(
                 Workspace(workspace),
-                args.model,
+                model_id,
                 args.prompt,
-                client,
+                model_client,
                 on_diff_preview=_confirm_diff if diff_mode else None,
                 on_diff_result=_print_diff_result if diff_mode else None,
                 trace=trace,
                 run_suite=partial(run_test_suite, workspace, suite)
                 if suite is not None
                 else None,
+            )
+        if replay is not None and not replay.finished:
+            reason = "The harness finished before consuming every replay step"
+            raise HarnessRunError(
+                reason,
+                RunSummary(
+                    result.summary.model_call_limit,
+                    result.summary.model_calls_made,
+                    reason,
+                ),
+                result.test_runs,
             )
     except (OSError, RuntimeError) as error:
         elapsed = perf_counter() - started_at
