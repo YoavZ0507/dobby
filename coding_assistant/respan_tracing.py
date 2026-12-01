@@ -1,4 +1,4 @@
-"""Collect a Codepilot run and send it to Respan as OTLP JSON."""
+"""Collect a Dobby run and send it to Respan as OTLP JSON."""
 
 import json
 from collections.abc import Iterator
@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 RESPAN_TRACES_URL = "https://api.respan.ai/api/v2/traces"
-RUN_NAME = "codepilot.run"
+RUN_NAME = "dobby.run"
 
 
 class RespanExportError(RuntimeError):
@@ -19,7 +19,7 @@ class RespanExportError(RuntimeError):
 
 class RespanTrace:
     def __init__(self, api_key: str) -> None:
-        """Start a trace for one Codepilot run.
+        """Start a trace for one Dobby run.
         Keep the exporter credential separate from the span data.
         """
         self._api_key = api_key
@@ -69,12 +69,12 @@ class RespanTrace:
                         "attributes": [
                             {
                                 "key": "service.name",
-                                "value": {"stringValue": "codepilot"},
+                                "value": {"stringValue": "dobby"},
                             }
                         ]
                     },
                     "scopeSpans": [
-                        {"scope": {"name": "codepilot"}, "spans": [root, *self._spans]}
+                        {"scope": {"name": "dobby"}, "spans": [root, *self._spans]}
                     ],
                 }
             ]

@@ -29,7 +29,7 @@ class CliFormatTests(unittest.TestCase):
         stderr = StringIO()
 
         with (
-            patch.object(sys, "argv", ["codepilot", *arguments]),
+            patch.object(sys, "argv", ["dobby", *arguments]),
             redirect_stdout(stdout),
             redirect_stderr(stderr),
             self.assertRaises(SystemExit) as error,
@@ -54,7 +54,7 @@ class CliFormatTests(unittest.TestCase):
         """
         stdout = StringIO()
         with (
-            patch.object(sys, "argv", ["codepilot", *arguments]),
+            patch.object(sys, "argv", ["dobby", *arguments]),
             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
             patch("coding_assistant.cli.Workspace") as make_workspace,
             patch("coding_assistant.cli.OpenRouterClient") as make_client,
@@ -264,7 +264,7 @@ class CliWorkflowTests(unittest.TestCase):
             patch.object(
                 sys,
                 "argv",
-                ["codepilot", "--model", "test-model", "Create a converter"],
+                ["dobby", "--model", "test-model", "Create a converter"],
             ),
             patch.dict(os.environ, {}, clear=True),
             patch("coding_assistant.openrouter_client.urlopen") as send,
@@ -290,7 +290,7 @@ class CliWorkflowTests(unittest.TestCase):
             patch.object(
                 sys,
                 "argv",
-                ["codepilot", "--model", "test-model", "Create a converter"],
+                ["dobby", "--model", "test-model", "Create a converter"],
             ),
             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
             patch("coding_assistant.cli.perf_counter", side_effect=[5.0, 7.5]),
@@ -347,7 +347,7 @@ class ConverterTests(unittest.TestCase):
                 )
                 stdout = StringIO()
                 argv = [
-                    "codepilot",
+                    "dobby",
                     "--model",
                     "test-model",
                     "--workspace",
@@ -422,7 +422,7 @@ class ConverterTests(unittest.TestCase):
                 target.write_bytes(original)
                 stdout = StringIO()
                 argv = [
-                    "codepilot",
+                    "dobby",
                     "--model",
                     "test-model",
                     "--workspace",
@@ -505,7 +505,7 @@ class ConverterTests(unittest.TestCase):
             target = Path(directory) / "converter.py"
             target.write_bytes(b"original\n")
             argv = [
-                "codepilot",
+                "dobby",
                 "--model",
                 "test-model",
                 "--workspace",
@@ -540,7 +540,7 @@ class ConverterTests(unittest.TestCase):
         ]
         with TemporaryDirectory() as directory:
             argv = [
-                "codepilot",
+                "dobby",
                 "--model",
                 "test-model",
                 "--workspace",
@@ -601,7 +601,7 @@ class ConverterTests(unittest.TestCase):
                 )
 
             argv = [
-                "codepilot",
+                "dobby",
                 "--model",
                 "test-model",
                 "--workspace",

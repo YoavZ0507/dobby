@@ -115,7 +115,7 @@ class SuiteRunnerTests(unittest.TestCase):
             (125, "", "Cannot connect to the Docker daemon", "Docker could not start"),
         )
         argv = [
-            "codepilot",
+            "dobby",
             "--test-only",
             "--workspace",
             str(self.program),

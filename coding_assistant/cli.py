@@ -141,7 +141,7 @@ def main() -> int:
     Display the model response and tests, and return the command's status.
     """
     parser = argparse.ArgumentParser(
-        prog="codepilot",
+        prog="dobby",
         description="Accept a coding request for a project workspace.",
     )
     model_source = parser.add_mutually_exclusive_group()
@@ -231,7 +231,7 @@ def main() -> int:
             try:
                 trace.export(succeeded=exit_code == 0)
             except RespanExportError as error:
-                print(f"codepilot: warning: {error}", file=sys.stderr)
+                print(f"{parser.prog}: warning: {error}", file=sys.stderr)
     return exit_code
 
 

@@ -1,4 +1,4 @@
-# Codepilot CLI behavior tracker
+# Dobby CLI behavior tracker
 
 ## Open decisions
 

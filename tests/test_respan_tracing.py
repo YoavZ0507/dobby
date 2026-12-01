@@ -51,7 +51,7 @@ class RespanTracingTests(unittest.TestCase):
         root, first_call, tool, last_call = self.spans_from_body(request.data)
         self.assertEqual(
             [span["name"] for span in (root, first_call, tool, last_call)],
-            ["codepilot.run", "model.call", "tool.read_file", "model.call"],
+            ["dobby.run", "model.call", "tool.read_file", "model.call"],
         )
         self.assertEqual(len(root["traceId"]), 32)
         self.assertEqual(
@@ -81,7 +81,7 @@ class RespanTracingTests(unittest.TestCase):
         """Fail the OpenRouter connection before any tool can be called.
         Check both services receive their own key and the trace records the failure.
         """
-        argv = ["codepilot", "--model", "test-model", "Read a file."]
+        argv = ["dobby", "--model", "test-model", "Read a file."]
         with (
             patch.object(sys, "argv", argv),
             patch.dict(
@@ -119,7 +119,7 @@ class RespanTracingTests(unittest.TestCase):
         """Finish an OpenRouter run and simulate a separate Respan rejection.
         Check that the terminal reports a warning without failing the completed run.
         """
-        argv = ["codepilot", "--model", "test-model", "Say ready."]
+        argv = ["dobby", "--model", "test-model", "Say ready."]
         response = BytesIO(
             b'{"choices":[{"message":{"role":"assistant","content":"Ready."}}]}'
         )

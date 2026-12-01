@@ -99,7 +99,7 @@ def run_test_suite(workspace: Path, suite: Path) -> SuiteResult:
     """Run the suite against a read-only snapshot with network access disabled.
     Return test counts and diagnostics or the reason the run is unverified.
     """
-    name = f"codepilot-tests-{uuid4().hex}"
+    name = f"dobby-tests-{uuid4().hex}"
     docker = (
         "docker",
         "run",

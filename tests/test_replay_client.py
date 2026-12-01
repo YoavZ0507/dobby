@@ -92,7 +92,7 @@ class ReplayTests(unittest.TestCase):
                 return SuiteResult(("docker", "run"), 30, 0, passed=5, failed=0)
 
             argv = [
-                "codepilot",
+                "dobby",
                 "--replay",
                 str(PROJECT / "replays/fail-then-repair.json"),
                 "--workspace",
