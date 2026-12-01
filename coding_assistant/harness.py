@@ -48,9 +48,28 @@ LIST_FILES_TOOL: ToolDefinition = {
     },
 }
 
+READ_LINES_TOOL: ToolDefinition = {
+    "name": "read_lines",
+    "description": (
+        "Read a range of lines from a UTF-8 workspace file. Line numbers start at 1 "
+        "and both endpoints are inclusive. Returns only lines that exist."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"},
+        },
+        "required": ["path", "start_line", "end_line"],
+        "additionalProperties": False,
+    },
+}
+
 TOOLS: tuple[ToolDefinition, ...] = (
     LIST_FILES_TOOL,
     READ_FILE_TOOL,
+    READ_LINES_TOOL,
     {
         "name": "write_file",
         "description": (
@@ -83,6 +102,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
 DIFF_TOOLS: tuple[ToolDefinition, ...] = (
     LIST_FILES_TOOL,
     READ_FILE_TOOL,
+    READ_LINES_TOOL,
     {
         "name": "propose_diff",
         "description": "Preview a unified diff for one existing file and apply it with user approval.",
@@ -114,7 +134,7 @@ SYSTEM_PROMPT = (
 )
 
 DIFF_SYSTEM_PROMPT = (
-    "Read the file the developer wants to edit with read_file. "
+    "Read the file the developer wants to edit with read_file or read_lines. "
     "Send the requested changes as a unified diff in a propose_diff tool call. "
     "Use a/ and b/ in the file headers and include hunk context, without Markdown fences. "
     "The tool previews the change before seeking approval. Summarize the actual tool result. "
@@ -227,6 +247,7 @@ def run_harness(
         instructions = DIFF_SYSTEM_PROMPT if diff_mode else SYSTEM_PROMPT
     instructions += (
         " Use list_files to discover paths when the request does not name them."
+        " Use read_lines to inspect specific line ranges."
     )
     messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[TestRun] = []
@@ -278,7 +299,7 @@ def run_harness(
                         "user",
                         "Automatic verification: the selected tests still fail. "
                         "Use the previous test output to repair the program. "
-                        "Read the current source with read_file before proposing another edit. "
+                        "Read the current source with read_file or read_lines before another edit. "
                         "Keep the test suite unchanged. The harness will run it again "
                         "after the edit is saved.",
                     )
@@ -373,14 +394,15 @@ def _run_tool(
     if missing:
         raise ValueError(f"Missing tool arguments ({', '.join(sorted(missing))})")
 
-    types = {"string": str, "boolean": bool}
+    types = {"string": str, "boolean": bool, "integer": int}
     for name, value in call.arguments.items():
         property_schema = parameters["properties"].get(name)
         if property_schema is None:
             raise ValueError(f"Unexpected tool argument ({name})")
         expected_type = property_schema["type"]
-        if not isinstance(value, types[expected_type]):
-            raise TypeError(f"{name} must be a {expected_type}")
+        if type(value) is not types[expected_type]:
+            article = "an" if expected_type == "integer" else "a"
+            raise TypeError(f"{name} must be {article} {expected_type}")
 
     if call.name == "run_tests" and run_suite is not None:
         return _run_suite(run_suite, test_runs)
@@ -392,6 +414,25 @@ def _run_tool(
         target, content, text = workspace.read_file_version(path)
         file_versions[target] = content
         return {"content": text}
+    if call.name == "read_lines":
+        start = cast(int, call.arguments["start_line"])
+        end = cast(int, call.arguments["end_line"])
+        if start < 1 or end < start:
+            raise ValueError("Line range must satisfy 1 <= start_line <= end_line")
+        target, content, text = workspace.read_file_version(path)
+        lines = text.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        selected = lines[start - 1 : end]
+        if selected:
+            file_versions[target] = content
+        return {
+            "path": path,
+            "lines": [
+                {"line_number": number, "text": line}
+                for number, line in enumerate(selected, start)
+            ],
+        }
     if call.name == "propose_diff" and on_diff_preview is not None:
         diff = cast(str, call.arguments["diff"])
         if not path.strip() or not diff.strip():

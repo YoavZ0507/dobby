@@ -219,7 +219,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(first_messages[-1], Message("user", prompt))
         self.assertEqual(
             {tool["name"] for tool in tools},
-            {"list_files", "read_file", "write_file", "run_tests"},
+            {"list_files", "read_file", "read_lines", "write_file", "run_tests"},
         )
         write_reply = model.requests[1][1][-1]
         self.assertEqual(write_reply.tool_call_id, "call-write")
@@ -356,7 +356,7 @@ class HarnessTests(unittest.TestCase):
 
         self.assertEqual(
             {tool["name"] for tool in model.requests[0][2]},
-            {"list_files", "read_file", "propose_diff"},
+            {"list_files", "read_file", "read_lines", "propose_diff"},
         )
         self.assertEqual(
             json.loads(model.requests[1][1][-1].content),
@@ -394,6 +394,65 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(
                     json.loads(tool_reply.content), {"files": ["converter.py"]}
                 )
+
+    def test_read_lines_returns_numbered_ranges_and_allows_an_approved_diff(self) -> None:
+        """Read a partial file with a scripted model and apply a diff based on it.
+        Verify line boundaries, call IDs, invalid arguments and workspace confinement.
+        """
+        path = "converter.py"
+        self.workspace.write_file(path, "# converter\n\nvalue = 1\n")
+        last_line = {"line_number": 3, "text": "value = 1"}
+        invalid_range = {"error": "Line range must satisfy 1 <= start_line <= end_line"}
+        requests = (
+            (
+                "range", path, 2, 10,
+                {"path": path, "lines": [{"line_number": 2, "text": ""}, last_line]},
+            ),
+            ("single", path, 3, 3, {"path": path, "lines": [last_line]}),
+            ("past-eof", path, 4, 5, {"path": path, "lines": []}),
+            ("zero", path, 0, 2, invalid_range),
+            ("reversed", path, 3, 2, invalid_range),
+            ("bool", path, True, 2, {"error": "start_line must be an integer"}),
+            (
+                "outside", "../outside.py", 1, 2,
+                {"error": "Path is outside the workspace (../outside.py)"},
+            ),
+        )
+        calls = tuple(
+            ToolCall(
+                call_id, "read_lines", {"path": filename, "start_line": start, "end_line": end}
+            )
+            for call_id, filename, start, end, _ in requests
+        )
+        diff = (
+            "--- a/converter.py\n"
+            "+++ b/converter.py\n"
+            "@@ -2,2 +2,2 @@\n"
+            " \n"
+            "-value = 1\n"
+            "+value = 2\n"
+        )
+        patch = ToolCall("patch", "propose_diff", {"path": path, "diff": diff})
+        model = ScriptedModel(
+            Message("assistant", tool_calls=calls),
+            Message("assistant", tool_calls=(patch,)),
+            Message("assistant", "Updated the value."),
+        )
+        preview = Mock(return_value=True)
+
+        result = run_harness(
+            self.workspace, "test-model", "Set value to 2.", model, on_diff_preview=preview
+        )
+
+        replies = [message for message in model.requests[1][1] if message.role == "tool"]
+        self.assertEqual(len(replies), len(requests))
+        for reply, (call_id, _, _, _, expected) in zip(replies, requests, strict=True):
+            with self.subTest(call_id=call_id):
+                self.assertEqual(reply.tool_call_id, call_id)
+                self.assertEqual(json.loads(reply.content), expected)
+        preview.assert_called_once_with(path, diff)
+        self.assertTrue(result.diff_applied)
+        self.assertEqual(self.workspace.read_file(path), "# converter\n\nvalue = 2\n")
 
     def test_preview_mode_rejects_blank_proposals_and_unavailable_tools(self) -> None:
         """Send a blank patch and request tools outside the preview tool list.
