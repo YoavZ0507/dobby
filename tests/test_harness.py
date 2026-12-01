@@ -219,7 +219,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(first_messages[-1], Message("user", prompt))
         self.assertEqual(
             {tool["name"] for tool in tools},
-            {"list_files", "read_file", "read_lines", "write_file", "run_tests"},
+            {"list_files", "read_file", "read_lines", "search_lines", "write_file", "run_tests"},
         )
         write_reply = model.requests[1][1][-1]
         self.assertEqual(write_reply.tool_call_id, "call-write")
@@ -356,7 +356,7 @@ class HarnessTests(unittest.TestCase):
 
         self.assertEqual(
             {tool["name"] for tool in model.requests[0][2]},
-            {"list_files", "read_file", "read_lines", "propose_diff"},
+            {"list_files", "read_file", "read_lines", "search_lines", "propose_diff"},
         )
         self.assertEqual(
             json.loads(model.requests[1][1][-1].content),
@@ -394,6 +394,29 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(
                     json.loads(tool_reply.content), {"files": ["converter.py"]}
                 )
+
+    def test_search_lines_returns_matches_and_errors_with_the_original_call_ids(self) -> None:
+        """Search from a scripted model and send an invalid search request.
+        Verify that the harness pairs results and validation errors with their calls.
+        """
+        self.workspace.write_file("converter.py", "# converter\nvalue = 1\n")
+        search = ToolCall("search", "search_lines", {"query": "value"})
+        invalid = ToolCall("invalid", "search_lines", {"query": True})
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(search, invalid)),
+            Message("assistant", "Found the value."),
+        )
+
+        run_harness(self.workspace, "test-model", "Find the value.", model)
+
+        match_reply, error_reply = model.requests[1][1][-2:]
+        self.assertEqual(match_reply.tool_call_id, "search")
+        self.assertEqual(
+            json.loads(match_reply.content),
+            {"matches": [{"path": "converter.py", "line_number": 2, "text": "value = 1"}]},
+        )
+        self.assertEqual(error_reply.tool_call_id, "invalid")
+        self.assertEqual(json.loads(error_reply.content), {"error": "query must be a string"})
 
     def test_read_lines_returns_numbered_ranges_and_allows_an_approved_diff(self) -> None:
         """Read a partial file with a scripted model and apply a diff based on it.

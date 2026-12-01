@@ -66,10 +66,25 @@ READ_LINES_TOOL: ToolDefinition = {
     },
 }
 
+SEARCH_LINES_TOOL: ToolDefinition = {
+    "name": "search_lines",
+    "description": (
+        "Find a literal, case-sensitive string in discoverable workspace files. "
+        "Return each matching line with its relative path, line number and text."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
 TOOLS: tuple[ToolDefinition, ...] = (
     LIST_FILES_TOOL,
     READ_FILE_TOOL,
     READ_LINES_TOOL,
+    SEARCH_LINES_TOOL,
     {
         "name": "write_file",
         "description": (
@@ -103,6 +118,7 @@ DIFF_TOOLS: tuple[ToolDefinition, ...] = (
     LIST_FILES_TOOL,
     READ_FILE_TOOL,
     READ_LINES_TOOL,
+    SEARCH_LINES_TOOL,
     {
         "name": "propose_diff",
         "description": "Preview a unified diff for one existing file and apply it with user approval.",
@@ -247,6 +263,7 @@ def run_harness(
         instructions = DIFF_SYSTEM_PROMPT if diff_mode else SYSTEM_PROMPT
     instructions += (
         " Use list_files to discover paths when the request does not name them."
+        " Use search_lines to locate relevant code by text."
         " Use read_lines to inspect specific line ranges."
     )
     messages = [Message("system", instructions), Message("user", prompt)]
@@ -408,6 +425,8 @@ def _run_tool(
         return _run_suite(run_suite, test_runs)
     if call.name == "list_files":
         return {"files": workspace.list_files()}
+    if call.name == "search_lines":
+        return {"matches": workspace.search_lines(cast(str, call.arguments["query"]))}
 
     path = cast(str, call.arguments["path"])
     if call.name == "read_file":

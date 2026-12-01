@@ -46,6 +46,39 @@ class WorkspaceTests(unittest.TestCase):
             self.workspace.list_files(), ["notes\ncontinued.txt", "pkg/a b.py", "z.py"]
         )
 
+    def test_search_lines_returns_literal_matches_only_from_discoverable_files(self) -> None:
+        """Search across workspace files and verify relative paths and matching lines.
+        Cover exclusions, no matches and malformed queries in the same workspace.
+        """
+        query = "--meter[1]"
+        (self.root / "a notes.txt").write_bytes(
+            b"header\r\n  --meter[1] and --meter[1]  \r\n--METER[1]\r\n"
+        )
+        (self.root / "z\nnotes.txt").write_text(f"distance {query}", encoding="utf-8")
+        (self.root / ".gitignore").write_text("ignored.txt\n!.env\n", encoding="utf-8")
+        for relative in (
+            ".env", ".git/config", "credentials.json", "vendor/helper.py",
+            "dist/generated.py", "bundle.min.js", "ignored.txt",
+        ):
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(query, encoding="utf-8")
+        outside = self.parent / "outside.txt"
+        outside.write_text(query, encoding="utf-8")
+        (self.root / "external.txt").symlink_to(outside)
+
+        self.assertEqual(
+            self.workspace.search_lines(query),
+            [
+                {"path": "a notes.txt", "line_number": 2, "text": f"  {query} and {query}  "},
+                {"path": "z\nnotes.txt", "line_number": 1, "text": f"distance {query}"},
+            ],
+        )
+        self.assertEqual(self.workspace.search_lines("absent"), [])
+        for invalid in ("", "  ", "two\nlines", "nul\0character"):
+            with self.subTest(query=invalid), self.assertRaisesRegex(ValueError, "Search query"):
+                self.workspace.search_lines(invalid)
+
     def test_read_file_returns_utf8_text(self) -> None:
         (self.root / "demo.py").write_text("# קילומטר\n", encoding="utf-8")
 

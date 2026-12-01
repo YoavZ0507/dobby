@@ -1,5 +1,7 @@
 """File and test operations for the selected workspace."""
 
+import base64
+import json
 import os
 import stat
 import subprocess
@@ -66,10 +68,56 @@ class Workspace:
         """List discoverable paths relative to the resolved workspace.
         Honor workspace ignore files and skip secrets, symlinks and generated files.
         """
+        output = self._run_discovery("list_files", "--files", "--null")
+        return sorted(os.fsdecode(path) for path in output.split(b"\0") if path)
+
+    def search_lines(self, query: str) -> list[dict[str, str | int]]:
+        """Find lines containing a literal, case-sensitive query in workspace files.
+        Return relative paths, one-based line numbers and matching text in path order.
+        """
+        if not query.strip() or any(character in query for character in "\r\n\0"):
+            raise ValueError("Search query must be non-blank single-line text without NUL")
+        output = self._run_discovery(
+            "search_lines",
+            "--json",
+            "--fixed-strings",
+            "--case-sensitive",
+            "--crlf",
+            "--sort", "path",
+            "--regexp", query,
+            "--", ".",
+        )
+        matches: list[dict[str, str | int]] = []
+        for record in output.splitlines():
+            event = json.loads(record)
+            if event["type"] != "match":
+                continue
+            data = event["data"]
+            path = data["path"]
+            filename = (
+                path["text"] if "text" in path
+                else os.fsdecode(base64.b64decode(path["bytes"]))
+            )
+            line = data["lines"]
+            content = (
+                line["text"] if "text" in line
+                else base64.b64decode(line["bytes"]).decode("utf-8", errors="replace")
+            )
+            matches.append(
+                {
+                    "path": filename.removeprefix("./"),
+                    "line_number": data["line_number"],
+                    "text": content.removesuffix("\r\n").removesuffix("\n"),
+                }
+            )
+        return matches
+
+    def _run_discovery(self, tool_name: str, *arguments: str) -> bytes:
+        """Run ripgrep with the same workspace exclusions for listing and searching.
+        Return raw output or surface a failure in the calling tool.
+        """
         command = [
             "rg",
-            "--files",
-            "--null",
             "--no-config",
             "--no-require-git",
             "--no-ignore-parent",
@@ -78,6 +126,7 @@ class Workspace:
         ]
         for glob in _DISCOVERY_EXCLUSIONS:
             command.extend(("--iglob", glob))
+        command.extend(arguments)
         try:
             result = subprocess.run(
                 command,
@@ -88,11 +137,11 @@ class Workspace:
                 timeout=30,
             )
         except FileNotFoundError as error:
-            raise RuntimeError("list_files requires ripgrep (rg) on PATH") from error
+            raise RuntimeError(f"{tool_name} requires ripgrep (rg) on PATH") from error
         if result.returncode not in (0, 1):
             details = result.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(details or "ripgrep could not list workspace files")
-        return sorted(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
+            raise RuntimeError(details or f"ripgrep could not complete {tool_name}")
+        return result.stdout
 
     def read_file(self, path: str | Path) -> str:
         """Read UTF-8 text from a file inside the workspace.
