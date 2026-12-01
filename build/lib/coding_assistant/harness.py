@@ -3,12 +3,13 @@
 import json
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from typing import Literal, TypedDict, cast
 
 from .respan_tracing import RespanTrace
+from .suite_runner import SuiteResult
 from .workspace import Workspace
 
 
@@ -81,6 +82,17 @@ DIFF_TOOLS: tuple[ToolDefinition, ...] = (
     },
 )
 
+SUITE_TEST_TOOL: ToolDefinition = {
+    "name": "run_tests",
+    "description": "Run the entire test suite selected by the developer.",
+    "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
 SYSTEM_PROMPT = (
     "Implement the developer's request in the selected workspace using the available tools. "
     "Keep the demo program and its unit tests in one runnable Python source file. "
@@ -116,6 +128,8 @@ class Message:
 ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], Message]
 DiffPreview = Callable[[str, str], bool | None]
 DiffResultHandler = Callable[[Mapping[str, object]], None]
+SuiteRunner = Callable[[], SuiteResult]
+TestRun = CompletedProcess[str] | SuiteResult
 DEFAULT_MODEL_CALL_LIMIT = 10
 
 
@@ -127,20 +141,42 @@ class RunSummary:
 
 
 class HarnessRunError(RuntimeError):
-    def __init__(self, message: str, summary: RunSummary) -> None:
+    def __init__(
+        self, message: str, summary: RunSummary, test_runs: tuple[TestRun, ...] = ()
+    ) -> None:
         """Report a run failure with its user-facing error message.
         Preserve the calls made and the reason the run stopped.
         """
         super().__init__(message)
         self.summary = summary
+        self.test_runs = test_runs
 
 
 @dataclass(frozen=True)
 class HarnessResult:
     response: str
-    test_runs: tuple[CompletedProcess[str], ...]
+    test_runs: tuple[TestRun, ...]
     summary: RunSummary
     diff_applied: bool = False
+
+
+def _available_tools(diff_mode: bool, has_suite: bool) -> tuple[ToolDefinition, ...]:
+    """Choose the editing tools and the applicable test command.
+    A selected suite accepts zero model-controlled arguments.
+    """
+    tools = DIFF_TOOLS if diff_mode else TOOLS
+    if not has_suite:
+        return tools
+    return (*[tool for tool in tools if tool["name"] != "run_tests"], SUITE_TEST_TOOL)
+
+
+def _run_suite(run_suite: SuiteRunner, test_runs: list[TestRun]) -> dict[str, object]:
+    """Run the selected suite and retain its report for the terminal.
+    Return a serialized test result for the model, including the exit code.
+    """
+    result = run_suite()
+    test_runs.append(result)
+    return asdict(result)
 
 
 def run_harness(
@@ -153,16 +189,35 @@ def run_harness(
     on_diff_preview: DiffPreview | None = None,
     on_diff_result: DiffResultHandler | None = None,
     trace: RespanTrace | None = None,
+    run_suite: SuiteRunner | None = None,
 ) -> HarnessResult:
     """Run the model's tools and request approval for unified diffs.
     Return the final answer, captured test runs, and whether a diff was applied.
     """
-    tools = DIFF_TOOLS if on_diff_preview is not None else TOOLS
-    instructions = DIFF_SYSTEM_PROMPT if on_diff_preview is not None else SYSTEM_PROMPT
+    diff_mode = on_diff_preview is not None
+    tools = _available_tools(diff_mode, run_suite is not None)
+    if run_suite is not None:
+        instructions = (
+            DIFF_SYSTEM_PROMPT
+            if diff_mode
+            else (
+                "Read the program before editing. Write its complete updated source with write_file."
+            )
+        )
+        instructions += (
+            " The harness runs the developer's full test suite after each edit. "
+            "Use the returned test output and exit code to repair the program if tests fail. "
+            "Keep all tests unchanged. Report an unverified edit if the suite could not run. "
+            "Only report a verified edit when the suite passes."
+        )
+    else:
+        instructions = DIFF_SYSTEM_PROMPT if diff_mode else SYSTEM_PROMPT
     messages = [Message("system", instructions), Message("user", prompt)]
-    test_runs: list[CompletedProcess[str]] = []
+    test_runs: list[TestRun] = []
     file_versions: dict[Path, bytes] = {}
     diff_applied = False
+    suite_edit_applied = False
+    repair_declined = False
     calls_made = 0
 
     for calls_made in range(1, max_turns + 1):
@@ -189,12 +244,35 @@ def run_harness(
         except (OSError, RuntimeError) as error:
             reason = str(error) or type(error).__name__
             raise HarnessRunError(
-                reason, RunSummary(max_turns, calls_made, reason)
+                reason, RunSummary(max_turns, calls_made, reason), tuple(test_runs)
             ) from error
         if not reply.tool_calls:
+            last_test = test_runs[-1] if test_runs else None
+            if (
+                suite_edit_applied
+                and not repair_declined
+                and isinstance(last_test, SuiteResult)
+                and last_test.unverified_reason is None
+                and last_test.failed
+            ):
+                if reply.content.strip():
+                    messages.append(reply)
+                messages.append(
+                    Message(
+                        "user",
+                        "Automatic verification: the selected tests still fail. "
+                        "Use the previous test output to repair the program. "
+                        "Read the current source with read_file before proposing another edit. "
+                        "Keep the test suite unchanged. The harness will run it again "
+                        "after the edit is saved.",
+                    )
+                )
+                continue
             if not reply.content.strip():
                 reason = "Model returned an empty final reply"
-                raise HarnessRunError(reason, RunSummary(max_turns, calls_made, reason))
+                raise HarnessRunError(
+                    reason, RunSummary(max_turns, calls_made, reason), tuple(test_runs)
+                )
             summary = RunSummary(
                 max_turns, calls_made, "Model returned a final response"
             )
@@ -223,7 +301,13 @@ def run_harness(
                         test_runs,
                         file_versions,
                         on_diff_preview=on_diff_preview,
+                        run_suite=run_suite,
                     )
+                    if run_suite is not None and (
+                        result.get("written") is True or result.get("applied") is True
+                    ):
+                        suite_edit_applied = True
+                        result["tests"] = _run_suite(run_suite, test_runs)
                     if attributes is not None:
                         if result.get("applied") is False:
                             attributes["codepilot.outcome"] = "declined"
@@ -239,6 +323,7 @@ def run_harness(
                 result = {"error": str(error)}
             if call.name == "propose_diff" and on_diff_preview is not None:
                 diff_applied = diff_applied or result.get("applied") is True
+                repair_declined = repair_declined or result.get("applied") is False
                 if on_diff_result is not None:
                     on_diff_result(result)
             messages.append(Message("tool", json.dumps(result), tool_call_id=call.id))
@@ -246,21 +331,23 @@ def run_harness(
     raise HarnessRunError(
         f"Model did not finish within {max_turns} turns",
         RunSummary(max_turns, calls_made, "Model call limit reached"),
+        tuple(test_runs),
     )
 
 
 def _run_tool(
     workspace: Workspace,
     call: ToolCall,
-    test_runs: list[CompletedProcess[str]],
+    test_runs: list[TestRun],
     file_versions: dict[Path, bytes],
     *,
     on_diff_preview: DiffPreview | None = None,
+    run_suite: SuiteRunner | None = None,
 ) -> dict[str, object]:
     """Validate a model request against the advertised tool schema.
     Dispatch the requested workspace operation and prepare its result.
     """
-    tools = DIFF_TOOLS if on_diff_preview is not None else TOOLS
+    tools = _available_tools(on_diff_preview is not None, run_suite is not None)
     definition = next((tool for tool in tools if tool["name"] == call.name), None)
     if definition is None:
         raise ValueError(f"Unknown tool ({call.name})")
@@ -278,6 +365,9 @@ def _run_tool(
         expected_type = property_schema["type"]
         if not isinstance(value, types[expected_type]):
             raise TypeError(f"{name} must be a {expected_type}")
+
+    if call.name == "run_tests" and run_suite is not None:
+        return _run_suite(run_suite, test_runs)
 
     path = cast(str, call.arguments["path"])
     if call.name == "read_file":

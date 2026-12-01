@@ -4,12 +4,22 @@ import argparse
 import os
 import sys
 from collections.abc import Mapping
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
+from shlex import join
 from time import perf_counter
 
-from .harness import DEFAULT_MODEL_CALL_LIMIT, HarnessRunError, RunSummary, run_harness
+from .harness import (
+    DEFAULT_MODEL_CALL_LIMIT,
+    HarnessRunError,
+    RunSummary,
+    TestRun,
+    run_harness,
+)
 from .openrouter_client import OpenRouterClient
 from .respan_tracing import RespanExportError, RespanTrace
+from .suite_runner import SuiteResult, run_test_suite, snapshot_test_suite
 from .workspace import Workspace
 
 
@@ -63,6 +73,68 @@ def _print_run_metrics(client: OpenRouterClient | None, elapsed: float) -> None:
     print(f"  Cost: {formatted_cost}")
 
 
+def _test_suite_directory(value: str) -> Path:
+    """Resolve the directory selected for the program's test suite.
+    Report invalid selections as command-line usage errors.
+    """
+    if not value.strip():
+        raise argparse.ArgumentTypeError("expected an existing test suite directory")
+    try:
+        directory = Path(value).expanduser().resolve()
+        if directory.is_dir():
+            return directory
+    except (OSError, RuntimeError) as error:
+        raise argparse.ArgumentTypeError(
+            f"could not resolve test suite directory ({value})"
+        ) from error
+    raise argparse.ArgumentTypeError(
+        f"expected an existing test suite directory ({value})"
+    )
+
+
+def _run_selected_suite(workspace: Path, suite: Path) -> int:
+    """Run the selected suite and print its shell command and test report.
+    Return a failure status when tests fail or the run cannot be verified.
+    """
+    print(f"Test suite: {suite}")
+    result = run_test_suite(workspace.resolve(), suite)
+    _print_suite_result(result)
+    return int(not result.verified)
+
+
+def _print_suite_result(result: SuiteResult) -> None:
+    """Display the selected suite's command and outcome.
+    Include unittest's named failure diagnostics when available.
+    """
+    print(f"Test command: {join(result.command)}")
+    print(f"Timeout: {result.timeout} s")
+    print(
+        f"Exit code: {result.returncode if result.returncode is not None else 'unavailable'}"
+    )
+    print(f"Passed: {result.passed if result.passed is not None else 'unavailable'}")
+    print(f"Failed: {result.failed if result.failed is not None else 'unavailable'}")
+    for output in (result.stdout, result.stderr):
+        if output:
+            print(output.rstrip("\n"))
+    if result.unverified_reason is not None:
+        print(f"Unverified: {result.unverified_reason}")
+
+
+def _print_test_runs(test_runs: tuple[TestRun, ...]) -> None:
+    """Display test results in the order the harness ran them.
+    Use the isolated suite report when a developer-selected suite is active.
+    """
+    for index, test_run in enumerate(test_runs, start=1):
+        if isinstance(test_run, SuiteResult):
+            print(f"\nTest suite run {index}")
+            _print_suite_result(test_run)
+        else:
+            print(f"\nUnit test run {index} (exit code {test_run.returncode})")
+            for output in (test_run.stdout, test_run.stderr):
+                if output:
+                    print(output.rstrip("\n"))
+
+
 def main() -> int:
     """Validate the terminal request and run it through the harness.
     Display the model response and tests, and return the command's status.
@@ -71,12 +143,23 @@ def main() -> int:
         prog="codepilot",
         description="Accept a coding request for a project workspace.",
     )
-    parser.add_argument("--model", required=True, help="Model ID to use.")
+    parser.add_argument("--model", help="Model ID to use when running the agent.")
     parser.add_argument(
         "--workspace",
         type=Path,
         default=Path("."),
         help="Project directory. Defaults to the current directory.",
+    )
+    parser.add_argument(
+        "--test-suite",
+        metavar="PATH",
+        type=_test_suite_directory,
+        help="Directory containing the test suite selected for this program.",
+    )
+    parser.add_argument(
+        "--test-only",
+        action="store_true",
+        help="Run the selected test suite in isolation without contacting the model.",
     )
     parser.add_argument(
         "--edit-mode",
@@ -85,22 +168,46 @@ def main() -> int:
         help="Write full files or preview and approve a unified diff. Defaults to full.",
     )
     parser.add_argument(
-        "prompt", help="What you want the assistant to build or change."
+        "prompt", nargs="?", help="What you want the assistant to build or change."
     )
     args = parser.parse_args()
 
-    if not args.model.strip():
-        parser.error("--model must be a non-empty model ID")
-    if not args.prompt.strip():
-        parser.error("prompt must be non-empty")
+    if args.test_only:
+        if args.test_suite is None:
+            parser.error("--test-only requires --test-suite")
+    else:
+        missing = [
+            name
+            for name, value in (("--model", args.model), ("prompt", args.prompt))
+            if value is None
+        ]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+        if not args.model.strip():
+            parser.error("--model must be a non-empty model ID")
+        if not args.prompt.strip():
+            parser.error("prompt must be non-empty")
 
     workspace = args.workspace.expanduser()
     if not workspace.is_dir():
         parser.error(f"workspace must be an existing directory ({workspace})")
 
+    if args.test_only:
+        return _run_selected_suite(workspace, args.test_suite)
+
+    workspace = workspace.resolve()
+    if args.test_suite is not None and (
+        args.test_suite.is_relative_to(workspace)
+        or workspace.is_relative_to(args.test_suite)
+    ):
+        parser.error("--test-suite must be separate from the editable workspace")
+
     api_key = os.environ.get("OPENROUTER_API_KEY", "")
     if not api_key.strip():
         parser.exit(1, f"{parser.prog}: error: set OPENROUTER_API_KEY before running\n")
+
+    if args.test_suite is not None:
+        print(f"Test suite: {args.test_suite}")
 
     respan_key = os.environ.get("RESPAN_API_KEY", "").strip()
     trace = RespanTrace(respan_key) if respan_key else None
@@ -131,18 +238,29 @@ def _run_command(
     started_at = perf_counter()
     try:
         client = OpenRouterClient(api_key)
-        result = run_harness(
-            Workspace(workspace.resolve()),
-            args.model,
-            args.prompt,
-            client,
-            on_diff_preview=_confirm_diff if diff_mode else None,
-            on_diff_result=_print_diff_result if diff_mode else None,
-            trace=trace,
+        suite_context = (
+            snapshot_test_suite(args.test_suite)
+            if args.test_suite is not None
+            else nullcontext()
         )
+        with suite_context as suite:
+            result = run_harness(
+                Workspace(workspace),
+                args.model,
+                args.prompt,
+                client,
+                on_diff_preview=_confirm_diff if diff_mode else None,
+                on_diff_result=_print_diff_result if diff_mode else None,
+                trace=trace,
+                run_suite=partial(run_test_suite, workspace, suite)
+                if suite is not None
+                else None,
+            )
     except (OSError, RuntimeError) as error:
         elapsed = perf_counter() - started_at
         print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        if isinstance(error, HarnessRunError):
+            _print_test_runs(error.test_runs)
         summary = (
             error.summary
             if isinstance(error, HarnessRunError)
@@ -153,15 +271,20 @@ def _run_command(
         parser.exit(1)
 
     elapsed = perf_counter() - started_at
-    print(result.response)
-    for index, test_run in enumerate(result.test_runs, start=1):
-        print(f"\nUnit test run {index} (exit code {test_run.returncode})")
-        for output in (test_run.stdout, test_run.stderr):
-            if output:
-                print(output.rstrip("\n"))
+    last_test = result.test_runs[-1] if result.test_runs else None
+    suite_failed = isinstance(last_test, SuiteResult) and not last_test.verified
+    if suite_failed:
+        print(
+            "Verification: unverified."
+            if last_test.unverified_reason
+            else "Verification: tests failed."
+        )
+    else:
+        print(result.response)
+    _print_test_runs(result.test_runs)
     _print_run_summary(result.summary)
     _print_run_metrics(client, elapsed)
 
     if diff_mode and not result.diff_applied:
         return 1
-    return int(bool(result.test_runs and result.test_runs[-1].returncode))
+    return int(suite_failed or bool(last_test and last_test.returncode))

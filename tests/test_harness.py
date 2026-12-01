@@ -11,6 +11,7 @@ from coding_assistant.harness import (
     _run_tool,
     run_harness,
 )
+from coding_assistant.suite_runner import SuiteResult
 from coding_assistant.workspace import Workspace
 
 DEMO_SOURCE = """import unittest
@@ -56,6 +57,145 @@ class HarnessTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.workspace = Workspace(self.root)
+
+    def test_suite_runs_after_each_edit_and_failure_reaches_the_model(self) -> None:
+        """Make an edit fail and have the model try to finish prematurely.
+        Verify the harness requests a repair and returns both automatic test results.
+        """
+        write = ToolCall(
+            "first", "write_file", {"path": "program.py", "content": "bad\n"}
+        )
+        repair = ToolCall(
+            "second",
+            "write_file",
+            {"path": "program.py", "content": "good\n", "overwrite": True},
+        )
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(write,)),
+            Message("assistant", "The tests failed, so I am done."),
+            Message("assistant", tool_calls=(repair,)),
+            Message("assistant", "Fixed and verified."),
+        )
+        failed = SuiteResult(
+            ("docker",), 30, 1, stderr="AssertionError: bad", passed=0, failed=1
+        )
+        passed = SuiteResult(("docker",), 30, 0, passed=1, failed=0)
+        run_suite = Mock(side_effect=[failed, passed])
+
+        result = run_harness(
+            self.workspace, "test-model", "Fix the program.", model, run_suite=run_suite
+        )
+
+        self.assertEqual(run_suite.call_count, 2)
+        self.assertEqual(result.test_runs, (failed, passed))
+        self.assertEqual(self.workspace.read_file("program.py"), "good\n")
+        self.assertEqual(result.summary.model_calls_made, 4)
+        feedback = model.requests[2][1][-1]
+        self.assertEqual(feedback.role, "user")
+        self.assertIn("selected tests still fail", feedback.content)
+        self.assertIn("read_file", feedback.content)
+        for request, call_id, test in zip(
+            (model.requests[1], model.requests[3]),
+            ("first", "second"),
+            (failed, passed),
+        ):
+            reply = request[1][-1]
+            self.assertEqual(reply.tool_call_id, call_id)
+            report = json.loads(reply.content)["tests"]
+            self.assertEqual(report["returncode"], test.returncode)
+            self.assertEqual(report["stderr"], test.stderr)
+        test_tool = next(
+            tool for tool in model.requests[0][2] if tool["name"] == "run_tests"
+        )
+        self.assertEqual(test_tool["parameters"]["properties"], {})
+
+    def test_declined_repair_does_not_force_another_repair_turn(self) -> None:
+        """Leave the initial applied edit failing and decline a later patch.
+        Check that the harness respects the decision without requesting more calls.
+        """
+        self.workspace.write_file("program.py", "value = 1\n")
+        read = ToolCall("first-read", "read_file", {"path": "program.py"})
+        first = ToolCall(
+            "first-edit",
+            "propose_diff",
+            {
+                "path": "program.py",
+                "diff": "--- a/program.py\n+++ b/program.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n",
+            },
+        )
+        reread = ToolCall("second-read", "read_file", {"path": "program.py"})
+        repair = ToolCall(
+            "repair",
+            "propose_diff",
+            {
+                "path": "program.py",
+                "diff": "--- a/program.py\n+++ b/program.py\n@@ -1 +1 @@\n-value = 2\n+value = 3\n",
+            },
+        )
+        model = ScriptedModel(
+            *(
+                Message("assistant", tool_calls=(call,))
+                for call in (read, first, reread, repair)
+            ),
+            Message("assistant", "Repair declined."),
+        )
+        failed = SuiteResult(("docker",), 30, 1, passed=0, failed=1)
+        approval = Mock(side_effect=[True, False])
+        run_suite = Mock(return_value=failed)
+
+        result = run_harness(
+            self.workspace,
+            "test-model",
+            "Fix the value.",
+            model,
+            on_diff_preview=approval,
+            run_suite=run_suite,
+        )
+
+        self.assertEqual(result.summary.model_calls_made, 5)
+        self.assertEqual(self.workspace.read_file("program.py"), "value = 2\n")
+        run_suite.assert_called_once_with()
+
+    def test_approved_diff_runs_the_suite_after_application(self) -> None:
+        """Approve a one-line patch against a read snapshot.
+        Verify that the suite observes the changed file exactly once.
+        """
+        self.workspace.write_file("program.py", "value = 1\n")
+        patch_text = (
+            "--- a/program.py\n+++ b/program.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+        )
+        read = ToolCall("read", "read_file", {"path": "program.py"})
+        propose = ToolCall(
+            "patch", "propose_diff", {"path": "program.py", "diff": patch_text}
+        )
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(read,)),
+            Message("assistant", tool_calls=(propose,)),
+            Message("assistant", "Applied and verified."),
+        )
+
+        def verify() -> SuiteResult:
+            """Inspect the program after the patch.
+            Return a passing isolated-suite report.
+            """
+            self.assertEqual(self.workspace.read_file("program.py"), "value = 2\n")
+            return SuiteResult(("docker",), 30, 0, passed=1, failed=0)
+
+        runner = Mock(side_effect=verify)
+        result = run_harness(
+            self.workspace,
+            "test-model",
+            "Fix the value.",
+            model,
+            on_diff_preview=Mock(return_value=True),
+            run_suite=runner,
+        )
+
+        runner.assert_called_once_with()
+        self.assertTrue(result.diff_applied)
+        self.assertEqual(
+            json.loads(model.requests[-1][1][-1].content)["tests"]["returncode"], 0
+        )
 
     def test_create_file_and_return_test_results(self) -> None:
         """Drive file creation and a test run through the model loop.

@@ -6,11 +6,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from urllib.error import HTTPError
 
 from coding_assistant.cli import main
 from coding_assistant.harness import HarnessResult, RunSummary
+from coding_assistant.suite_runner import SuiteResult
 
 
 def setUpModule() -> None:
@@ -46,9 +47,10 @@ class CliFormatTests(unittest.TestCase):
         model: str,
         workspace: Path,
         prompt: str,
+        test_suite: Path | None = None,
     ) -> None:
         """Capture the harness request built from accepted CLI arguments.
-        Verify that the model, workspace and prompt passed through unchanged.
+        Verify the harness arguments and any selected test suite reported by the CLI.
         """
         stdout = StringIO()
         with (
@@ -80,10 +82,14 @@ class CliFormatTests(unittest.TestCase):
             on_diff_preview=None,
             on_diff_result=None,
             trace=None,
+            run_suite=ANY if test_suite is not None else None,
+        )
+        suite_line = (
+            f"Test suite: {test_suite.resolve()}\n" if test_suite is not None else ""
         )
         self.assertEqual(
             stdout.getvalue(),
-            "Request completed.\n\nRun summary\n  Model call limit: 10\n"
+            suite_line + "Request completed.\n\nRun summary\n  Model call limit: 10\n"
             "  Model calls made: 1\n  Stop reason: Model returned a final response\n"
             "\nRun metrics\n  Output tokens: unavailable\n"
             "  Elapsed time: 1.00 s\n  Cost: unavailable\n",
@@ -91,6 +97,54 @@ class CliFormatTests(unittest.TestCase):
 
     def test_rejects_missing_model(self) -> None:
         self.assert_usage_error(["Create a converter"], "required: --model")
+
+    def test_selects_a_different_suite_for_each_program(self) -> None:
+        """Select separate workspaces and test directories for two programs.
+        Verify that each command reports the directory selected by the developer.
+        """
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for program in ("converter", "calculator"):
+                with self.subTest(program=program):
+                    workspace = root / program
+                    suite = root / "verification" / program
+                    workspace.mkdir()
+                    suite.mkdir(parents=True)
+                    self.assert_request(
+                        [
+                            "--model",
+                            "test-model",
+                            "--workspace",
+                            str(workspace),
+                            "--test-suite",
+                            str(suite),
+                            "Read the program.",
+                        ],
+                        model="test-model",
+                        workspace=workspace,
+                        prompt="Read the program.",
+                        test_suite=suite,
+                    )
+
+    def test_rejects_invalid_test_suite_directories(self) -> None:
+        """Pass a missing directory, a file, and an empty suite path.
+        Check that argparse rejects each selection as a usage error.
+        """
+        with TemporaryDirectory() as directory:
+            suite_file = Path(directory) / "converter_suite.py"
+            suite_file.touch()
+            for invalid in (str(Path(directory) / "missing"), str(suite_file), ""):
+                with self.subTest(invalid=invalid):
+                    self.assert_usage_error(
+                        [
+                            "--model",
+                            "test-model",
+                            "--test-suite",
+                            invalid,
+                            "Read the program.",
+                        ],
+                        "expected an existing test suite directory",
+                    )
 
     def test_rejects_missing_prompt(self) -> None:
         self.assert_usage_error(["--model", "test-model"], "required: prompt")
@@ -512,6 +566,69 @@ class ConverterTests(unittest.TestCase):
             "  Stop reason: Model call limit reached\n\nRun metrics\n",
             stdout.getvalue(),
         )
+
+    def test_agent_reports_unverified_edits_and_uses_the_frozen_suite(self) -> None:
+        """Return a failed-to-start test run after a model edit.
+        Verify that the original test snapshot is used and success is withheld.
+        """
+        responses = (
+            self.tool_response(
+                "write_file", {"path": "program.py", "content": "value = 1\n"}
+            ),
+            self.completion(content="Verified successfully."),
+        )
+        stdout = StringIO()
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace, suite = root / "program", root / "tests"
+            workspace.mkdir()
+            suite.mkdir()
+            test_file = suite / "example_suite.py"
+            test_file.write_text("# original\n", encoding="utf-8")
+
+            def verify(program: Path, snapshot: Path) -> SuiteResult:
+                """Change the original fixture and inspect the saved suite.
+                Simulate a container failure for the frozen suite.
+                """
+                self.assertEqual(program, workspace)
+                test_file.write_text("# changed externally\n", encoding="utf-8")
+                self.assertEqual(
+                    (snapshot / test_file.name).read_text(encoding="utf-8"),
+                    "# original\n",
+                )
+                return SuiteResult(
+                    ("docker", "run"), 30, unverified_reason="Test command timed out."
+                )
+
+            argv = [
+                "codepilot",
+                "--model",
+                "test-model",
+                "--workspace",
+                str(workspace),
+                "--test-suite",
+                str(suite),
+                "Edit the program.",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch(
+                    "coding_assistant.openrouter_client.urlopen", side_effect=responses
+                ) as send,
+                patch("coding_assistant.cli.run_test_suite", side_effect=verify) as run,
+                redirect_stdout(stdout),
+            ):
+                self.assertEqual(main(), 1)
+            run.assert_called_once()
+            message = json.loads(send.call_args.args[0].data)["messages"][-1]
+            report = json.loads(message["content"])["tests"]
+            self.assertIsNone(report["returncode"])
+            self.assertEqual(report["unverified_reason"], "Test command timed out.")
+
+        self.assertIn("Verification: unverified.", stdout.getvalue())
+        self.assertIn("Unverified: Test command timed out.", stdout.getvalue())
+        self.assertNotIn("Verified successfully.", stdout.getvalue())
 
     def tool_response(
         self,
