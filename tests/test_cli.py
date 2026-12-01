@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import ANY, patch
 from urllib.error import HTTPError
+from urllib.request import Request
 
 from coding_assistant.cli import main
 from coding_assistant.harness import HarnessResult, RunSummary
@@ -84,6 +85,7 @@ class CliFormatTests(unittest.TestCase):
             on_diff_result=None,
             trace=None,
             run_suite=ANY if test_suite is not None else None,
+            semantic_search=ANY,
         )
         suite_line = (
             f"Test suite: {test_suite.resolve()}\n" if test_suite is not None else ""
@@ -656,10 +658,59 @@ class ConverterTests(unittest.TestCase):
         self.assertIn("Unverified: Test command timed out.", stdout.getvalue())
         self.assertNotIn("Verified successfully.", stdout.getvalue())
 
+    def test_model_finds_and_reads_code_through_semantic_search(self) -> None:
+        """Ask a scripted model to search for code and read the returned range.
+        Use fake embeddings and verify the real CLI, harness and index interact.
+        """
+        query = "Where do we convert miles to kilometers?"
+        code = "def convert(miles):\n    return miles * 1.609344"
+        distractor = "def title():\n    return 'Distance'"
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "distance.py").write_text(
+                f"# Conversions\n\n{code}\n\n{distractor}\n", encoding="utf-8"
+            )
+
+            def reply(request: Request, **_kwargs: object) -> BytesIO:
+                """Choose the next model action using the actual tool result.
+                Verify that both tool replies are linked to their originating calls.
+                """
+                payload = json.loads(request.data)
+                previous = payload["messages"][-1]
+                if previous["role"] == "user":
+                    self.assertIn("search_code", {tool["function"]["name"] for tool in payload["tools"]})
+                    return self.tool_response("search_code", {"query": query})
+                result = json.loads(previous["content"])
+                if previous["tool_call_id"] == "call-search_code":
+                    match = result["matches"][0]
+                    self.assertEqual(
+                        match,
+                        {"name": "convert", "path": "distance.py", "start_line": 3, "end_line": 4},
+                    )
+                    return self.tool_response(
+                        "read_lines", {key: match[key] for key in ("path", "start_line", "end_line")}
+                    )
+                self.assertEqual(previous["tool_call_id"], "call-read_lines")
+                self.assertEqual("\n".join(line["text"] for line in result["lines"]), code)
+                return self.completion(content="Found the conversion.")
+
+            with (
+                patch.object(sys, "argv", ["dobby", "--model", "test-model", "--workspace", directory, query]),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch("coding_assistant.openrouter_client.urlopen", side_effect=reply),
+                patch("coding_assistant.cli.OllamaClient") as ollama,
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                embed = ollama.return_value.embed
+                embed.side_effect = [[[1.0, 0.0], [0.0, 1.0]], [[1.0, 0.0]]]
+                self.assertEqual(main(), 0)
+
+            self.assertEqual([call.args[0] for call in embed.call_args_list], [[code, distractor], [query]])
+            self.assertIn("Found the conversion.", stdout.getvalue())
+
     def tool_response(
         self,
         name: str,
-        arguments: dict[str, str],
+        arguments: dict[str, object],
         *,
         usage: dict[str, int | float] | None = None,
     ) -> BytesIO:

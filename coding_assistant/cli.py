@@ -10,6 +10,7 @@ from pathlib import Path
 from shlex import join
 from time import perf_counter
 
+from .code_search import search_code
 from .harness import (
     DEFAULT_MODEL_CALL_LIMIT,
     HarnessRunError,
@@ -17,6 +18,7 @@ from .harness import (
     TestRun,
     run_harness,
 )
+from .ollama_client import DEFAULT_EMBEDDING_MODEL, OllamaClient
 from .openrouter_client import OpenRouterClient
 from .replay_client import ReplayClient
 from .respan_tracing import RespanExportError, RespanTrace
@@ -274,8 +276,12 @@ def _run_command(
         if replay is None:
             client = OpenRouterClient(api_key)
             model_id, model_client = args.model, client
+            semantic_search = partial(
+                search_code, embed=OllamaClient().embed, model_id=DEFAULT_EMBEDDING_MODEL
+            )
         else:
             model_id, model_client = "replay", replay
+            semantic_search = None
         suite_context = (
             snapshot_test_suite(args.test_suite)
             if args.test_suite is not None
@@ -296,6 +302,7 @@ def _run_command(
                 run_suite=partial(run_test_suite, workspace, suite)
                 if suite is not None
                 else None,
+                semantic_search=semantic_search,
             )
         if replay is not None and not replay.finished and not result.diff_declined:
             reason = "The harness finished before consuming every replay step"

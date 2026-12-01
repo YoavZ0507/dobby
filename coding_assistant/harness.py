@@ -8,6 +8,7 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from typing import Literal, TypedDict, cast
 
+from .code_search import CodeMatch
 from .respan_tracing import RespanTrace
 from .suite_runner import SuiteResult
 from .workspace import Workspace
@@ -71,6 +72,21 @@ SEARCH_LINES_TOOL: ToolDefinition = {
     "description": (
         "Find a literal, case-sensitive string in discoverable workspace files. "
         "Return each matching line with its relative path, line number and text."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
+SEARCH_CODE_TOOL: ToolDefinition = {
+    "name": "search_code",
+    "description": (
+        "Find Python functions by meaning using a natural-language query. "
+        "Return up to three function names, workspace paths and inclusive line ranges. "
+        "Read a result with read_lines."
     ),
     "parameters": {
         "type": "object",
@@ -197,6 +213,7 @@ ModelClient = Callable[[str, tuple[Message, ...], tuple[ToolDefinition, ...]], M
 DiffPreview = Callable[[str, str], bool | None]
 DiffResultHandler = Callable[[Mapping[str, object]], None]
 SuiteRunner = Callable[[], SuiteResult]
+SemanticSearch = Callable[[Workspace, str], list[CodeMatch]]
 TestRun = CompletedProcess[str] | SuiteResult
 DEFAULT_MODEL_CALL_LIMIT = 10
 
@@ -229,11 +246,15 @@ class HarnessResult:
     diff_declined: bool = False
 
 
-def _available_tools(diff_mode: bool, has_suite: bool) -> tuple[ToolDefinition, ...]:
-    """Choose the editing tools and the applicable test command.
-    A selected suite accepts zero model-controlled arguments.
+def _available_tools(
+    diff_mode: bool, has_suite: bool, has_semantic_search: bool
+) -> tuple[ToolDefinition, ...]:
+    """Choose the editing tools and any configured semantic search.
+    Use the suite runner's argument-free test tool when a suite is selected.
     """
     tools = DIFF_TOOLS if diff_mode else TOOLS
+    if has_semantic_search:
+        tools = (*tools, SEARCH_CODE_TOOL)
     if not has_suite:
         return tools
     return (*[tool for tool in tools if tool["name"] != "run_tests"], SUITE_TEST_TOOL)
@@ -259,12 +280,13 @@ def run_harness(
     on_diff_result: DiffResultHandler | None = None,
     trace: RespanTrace | None = None,
     run_suite: SuiteRunner | None = None,
+    semantic_search: SemanticSearch | None = None,
 ) -> HarnessResult:
     """Run the model's tools and request approval for unified diffs.
     Return the final answer, captured test runs, and whether a diff was applied.
     """
     diff_mode = on_diff_preview is not None
-    tools = _available_tools(diff_mode, run_suite is not None)
+    tools = _available_tools(diff_mode, run_suite is not None, semantic_search is not None)
     if run_suite is not None:
         instructions = (
             DIFF_SYSTEM_PROMPT
@@ -286,6 +308,8 @@ def run_harness(
         " Use search_lines to locate relevant code by text."
         " Use read_lines to inspect specific line ranges."
     )
+    if semantic_search is not None:
+        instructions += " Use search_code to find Python code by meaning."
     messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[TestRun] = []
     file_versions: dict[Path, bytes] = {}
@@ -375,6 +399,7 @@ def run_harness(
                         file_versions,
                         on_diff_preview=on_diff_preview,
                         run_suite=run_suite,
+                        semantic_search=semantic_search,
                     )
                     if run_suite is not None and (
                         result.get("written") is True or result.get("applied") is True
@@ -440,11 +465,14 @@ def _run_tool(
     *,
     on_diff_preview: DiffPreview | None = None,
     run_suite: SuiteRunner | None = None,
+    semantic_search: SemanticSearch | None = None,
 ) -> dict[str, object]:
     """Validate a model request against the advertised tool schema.
     Dispatch the requested workspace operation and prepare its result.
     """
-    tools = _available_tools(on_diff_preview is not None, run_suite is not None)
+    tools = _available_tools(
+        on_diff_preview is not None, run_suite is not None, semantic_search is not None
+    )
     definition = next((tool for tool in tools if tool["name"] == call.name), None)
     if definition is None:
         raise ValueError(f"Unknown tool ({call.name})")
@@ -470,6 +498,8 @@ def _run_tool(
         return {"files": workspace.list_files()}
     if call.name == "search_lines":
         return {"matches": workspace.search_lines(cast(str, call.arguments["query"]))}
+    if call.name == "search_code" and semantic_search is not None:
+        return {"matches": semantic_search(workspace, cast(str, call.arguments["query"]))}
 
     path = cast(str, call.arguments["path"])
     if call.name == "read_file":
