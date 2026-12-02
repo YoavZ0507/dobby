@@ -10,10 +10,13 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from .workspace import Workspace
+
 TEST_IMAGE = "python:3.12-slim"
 TEST_TIMEOUT = 30
 _RESULT_MARKER = "\nCODEPILOT_TEST_RESULT="
 _RUNNER = """\
+import importlib.util
 import json
 import sys
 import unittest
@@ -29,7 +32,18 @@ class CountingResult(unittest.TextTestResult):
         super().addSuccess(test)
 
 sys.path.append("/program")
-suite = unittest.defaultTestLoader.discover("/suite", pattern="*_suite.py")
+if len(sys.argv) == 2:
+    from pathlib import Path
+
+    path = Path("/program") / sys.argv.pop()
+    sys.path.append(str(path.parent))
+    spec = importlib.util.spec_from_file_location("_dobby_selected_test", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+else:
+    suite = unittest.defaultTestLoader.discover("/suite", pattern="*_suite.py")
 result = unittest.TextTestRunner(verbosity=2, resultclass=CountingResult).run(suite)
 failed_tests = {getattr(test, "test_case", test).id() for test, _ in result.failures + result.errors}
 failed_tests.update(test.id() for test in result.unexpectedSuccesses)
@@ -95,7 +109,18 @@ def snapshot_test_suite(suite: Path) -> Iterator[Path]:
         yield snapshot
 
 
-def run_test_suite(workspace: Path, suite: Path) -> SuiteResult:
+def run_test_file(workspace: Path, path: str) -> SuiteResult:
+    """Validate an individual Python test file inside the workspace.
+    Run it through the same isolated unittest runner as a configured suite.
+    """
+    project = Workspace(workspace)
+    target = project.resolve_path(path)
+    if target.suffix != ".py" or not target.is_file():
+        raise ValueError("Test path must point to an existing Python file")
+    return run_test_suite(project.root, None, test_file=target.relative_to(project.root))
+
+
+def run_test_suite(workspace: Path, suite: Path | None, *, test_file: Path | None = None) -> SuiteResult:
     """Run the suite against a read-only snapshot with network access disabled.
     Return test counts and diagnostics or the reason the run is unverified.
     """
@@ -132,6 +157,7 @@ def run_test_suite(workspace: Path, suite: Path) -> SuiteResult:
         "-I",
         "-B",
         "/suite/.codepilot_runner.py",
+        *((test_file.as_posix(),) if test_file is not None else ()),
     )
     command = (*docker, *runner)
     try:
@@ -147,7 +173,12 @@ def run_test_suite(workspace: Path, suite: Path) -> SuiteResult:
                 *runner,
             )
             _copy_python_files(workspace, program)
-            _copy_python_files(suite, tests)
+            if suite is None:
+                tests.mkdir(mode=0o755)
+                if test_file is not None and not (program / test_file).is_file():
+                    raise FileNotFoundError(f"Test file was not staged: {test_file}")
+            else:
+                _copy_python_files(suite, tests)
             runner_file = tests / ".codepilot_runner.py"
             runner_file.write_text(_RUNNER, encoding="utf-8")
             runner_file.chmod(0o644)

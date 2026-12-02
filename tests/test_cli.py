@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import unittest
+from collections.abc import Iterator
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -273,6 +274,193 @@ class CliFormatTests(unittest.TestCase):
 
 
 class CliWorkflowTests(unittest.TestCase):
+    def test_code_chat_replaces_a_read_file_and_reruns_the_selected_test_file(self) -> None:
+        """Select one test file and then approve a complete file replacement.
+        Verify both test runs target the same file and the report reflects the replacement.
+        """
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            target = workspace / "converter.py"
+            target.write_bytes(b"value = 1\n")
+            (workspace / "test_converter.py").touch()
+            responses = [
+                self.tool_response("run_tests", {"path": "test_converter.py"}),
+                self.tool_response("read_file", {"path": "converter.py"}),
+                self.tool_response("write_file", {
+                    "path": "converter.py", "overwrite": True, "content": "value = 2\n",
+                }),
+                self.completion(content="Finished."),
+            ]
+            answers = iter([
+                "/code Replace converter.py and verify it with test_converter.py.",
+                directory, "", "", "yes", "/exit",
+            ])
+            observed = []
+
+            def test_file(root: Path, path: str) -> SuiteResult:
+                """Observe the version under test each time the runner is invoked.
+                Return a successful controlled result for the selected test file.
+                """
+                observed.append((root / "converter.py").read_bytes())
+                self.assertEqual(path, "test_converter.py")
+                return SuiteResult(("docker", "run"), 30, 0, passed=1, failed=0)
+
+            def read(prompt: str) -> str:
+                """Verify the actual file remains original until confirmation.
+                Return the next answer in the scripted interaction.
+                """
+                if prompt.startswith("Replace this file?"):
+                    self.assertEqual(target.read_bytes(), b"value = 1\n")
+                return next(answers)
+
+            with (
+                patch.object(sys, "argv", ["dobby"]),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch("coding_assistant.document_cli.search_folders", return_value=(workspace,)),
+                patch("coding_assistant.openrouter_client.urlopen", side_effect=responses) as model,
+                patch("coding_assistant.harness.run_test_file", side_effect=test_file),
+                patch("builtins.input", side_effect=read),
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                self.assertEqual(main(), 0)
+            self.assertEqual(observed, [b"value = 1\n", b"value = 2\n"])
+            self.assertIn("Proposed full replacement", stdout.getvalue())
+            self.assertIn("Last test run: 1 passed, 0 failed.", stdout.getvalue())
+            request = json.loads(model.call_args.args[0].data)
+            self.assertEqual(json.loads(request["messages"][-1]["content"])["tests"]["returncode"], 0)
+
+    def test_code_chat_creates_a_new_file_only_after_approval(self) -> None:
+        """Start a code request inline and discover an initially empty workspace.
+        Preview its new-file contents and respect approval or refusal.
+        """
+        for answer in ("yes", "no"):
+            with self.subTest(answer=answer), TemporaryDirectory() as directory:
+                workspace = Path(directory)
+                target = workspace / "hello.py"
+                content = 'print("Hello, world!")\n'
+                replies = [
+                    self.tool_response("list_files", {}),
+                    self.tool_response("create_file", {"path": "hello.py", "content": content}),
+                    self.completion(content="Done."),
+                ]
+                responses = iter([
+                    "/code I want to create hello.py that prints Hello World.",
+                    directory, "", "", answer, "/exit",
+                ])
+
+                def read(
+                    prompt: str, *, target: Path = target, content: str = content, responses: Iterator[str] = responses,
+                ) -> str:
+                    """Script workspace setup and verify creation has not occurred yet.
+                    Confirm the proposed contents are visible before answering.
+                    """
+                    if prompt.startswith("Create this file?"):
+                        self.assertFalse(target.exists())
+                        self.assertIn(content, stdout.getvalue())
+                    return next(responses)
+
+                with (
+                    patch.object(sys, "argv", ["dobby"]),
+                    patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                    patch("coding_assistant.document_cli.search_folders", return_value=(workspace,)),
+                    patch("coding_assistant.openrouter_client.urlopen", side_effect=replies) as model,
+                    patch("builtins.input", side_effect=read),
+                    redirect_stdout(StringIO()) as stdout,
+                ):
+                    self.assertEqual(main(), 0)
+                if answer == "yes":
+                    self.assertEqual(target.read_text(encoding="utf-8"), content)
+                    self.assertIn("Created: 'hello.py'", stdout.getvalue())
+                    self.assertIn("Verification: unverified (no test file or suite ran).", stdout.getvalue())
+                else:
+                    self.assertFalse(target.exists())
+                    self.assertIn("User declined the change", stdout.getvalue())
+                requests = [json.loads(call.args[0].data) for call in model.call_args_list]
+                self.assertNotIn("create_file", {tool["function"]["name"] for tool in requests[0]["tools"]})
+                self.assertIn("create_file", {tool["function"]["name"] for tool in requests[1]["tools"]})
+
+    def test_code_chat_applies_an_approved_patch_and_returns_to_document_chat(self) -> None:
+        """Enter code mode from the startup hint and execute a verified edit.
+        Reenter code mode with the same settings and ask a read-only question.
+        """
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace, suite = root / "project", root / "tests"
+            workspace.mkdir()
+            suite.mkdir()
+            target = workspace / "converter.py"
+            target.write_text("value = 1\n", encoding="utf-8")
+            (suite / "test_converter.py").write_text("# Test fixture\n", encoding="utf-8")
+            diff = "--- a/converter.py\n+++ b/converter.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+            replies = [
+                self.tool_response("search_lines", {"query": "value"}),
+                self.tool_response("read_file", {"path": "converter.py"}),
+                self.tool_response("propose_diff", {"path": "converter.py", "diff": diff}),
+                self.completion(content="Edited the converter."),
+                self.tool_response("read_file", {"path": "converter.py"}),
+                self.completion(content="The converter value is 2."),
+            ]
+            with (
+                patch.object(sys, "argv", ["dobby"]),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch("coding_assistant.document_cli.search_folders", return_value=(workspace,)),
+                patch("coding_assistant.openrouter_client.urlopen", side_effect=replies) as model,
+                patch(
+                    "coding_assistant.cli.run_test_suite",
+                    return_value=SuiteResult(("docker", "run"), 30, 0, passed=6, failed=0),
+                ) as run_suite,
+                patch("builtins.input", side_effect=[
+                    "/code", str(workspace), "", str(suite),
+                    "Change the converter value.", "yes", "Show me what changed.",
+                    "/docs", "/code", "Where is the value set?", "/exit",
+                ]),
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                self.assertEqual(main(), 0)
+            output = stdout.getvalue()
+            self.assertIn("Type /code to enter code mode.", output)
+            self.assertIn("search_lines returned 1 results.", output)
+            self.assertIn("Last test run: 6 passed, 0 failed.", output)
+            self.assertIn("Document mode.", output)
+            self.assertIn("The converter value is 2.", output)
+            self.assertEqual(target.read_bytes(), b"value = 2\n")
+            run_suite.assert_called_once()
+            self.assertEqual(model.call_count, 6)
+            first, _, third, *_ = [json.loads(call.args[0].data) for call in model.call_args_list]
+            self.assertEqual(first["model"], "nvidia/nemotron-3.5-lightning:free")
+            self.assertNotIn("propose_diff", {tool["function"]["name"] for tool in first["tools"]})
+            self.assertIn("propose_diff", {tool["function"]["name"] for tool in third["tools"]})
+
+    def test_code_chat_retries_and_rejects_unsupported_success_claims(self) -> None:
+        """Return a premature success claim twice without calling tools.
+        Verify code chat reports the missing work and stays open.
+        """
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(sys, "argv", ["dobby"]),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+            patch("coding_assistant.document_cli.search_folders", return_value=()),
+            patch(
+                "coding_assistant.openrouter_client.urlopen",
+                side_effect=[self.completion(content="Done. Tests passed.") for _ in range(2)],
+            ) as model,
+            patch("builtins.input", side_effect=[
+                "/code", directory, "test-model", "", "Fix the converter.", "/docs", "/exit",
+            ]),
+            redirect_stdout(StringIO()) as stdout,
+            redirect_stderr(StringIO()) as stderr,
+        ):
+            self.assertEqual(main(), 0)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(model.call_count, 2)
+        retry = json.loads(model.call_args.args[0].data)
+        self.assertIn("Read the relevant code", retry["messages"][-1]["content"])
+        test_tool = next(tool["function"] for tool in retry["tools"] if tool["function"]["name"] == "run_tests")
+        self.assertEqual(test_tool["parameters"]["required"], ["path"])
+        self.assertIn("Couldn't inspect the code. No files were changed.", stderr.getvalue())
+        self.assertNotIn("Tests passed.", stdout.getvalue())
+        self.assertIn("Document mode.", stdout.getvalue())
+
     def test_missing_api_key_stops_before_the_model_request(self) -> None:
         """Run a valid command without the API key.
         Confirm it exits with a credential error before contacting OpenRouter.

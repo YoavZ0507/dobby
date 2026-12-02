@@ -161,7 +161,7 @@ class DocumentCliTests(unittest.TestCase):
             """
             self.assertEqual(request.full_url, "https://openrouter.ai/api/v1/chat/completions")
             payload = json.loads(request.data)
-            self.assertEqual(payload["model"], "google/gemma-4-26b-a4b-it:free")
+            self.assertEqual(payload["model"], "nvidia/nemotron-3.5-lightning:free")
             self.assertEqual(
                 {tool["function"]["name"] for tool in payload["tools"]},
                 {"find_documents", "find_in_document"},

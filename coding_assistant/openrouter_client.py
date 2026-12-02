@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 from .harness import Message, ToolCall, ToolDefinition
 
 CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
 
 
 class OpenRouterError(RuntimeError):

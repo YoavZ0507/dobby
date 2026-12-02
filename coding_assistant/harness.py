@@ -10,7 +10,7 @@ from typing import Literal, TypedDict, cast
 
 from .code_search import CodeMatch
 from .respan_tracing import RespanTrace
-from .suite_runner import SuiteResult
+from .suite_runner import SuiteResult, run_test_file
 from .workspace import Workspace
 
 
@@ -96,38 +96,41 @@ SEARCH_CODE_TOOL: ToolDefinition = {
     },
 }
 
+WRITE_FILE_TOOL: ToolDefinition = {
+    "name": "write_file",
+    "description": (
+        "Write the complete contents of a file. For a requested edit, "
+        "read the existing file first and set overwrite to true."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "overwrite": {"type": "boolean"},
+        },
+        "required": ["path", "content"],
+        "additionalProperties": False,
+    },
+}
+TEST_FILE_TOOL: ToolDefinition = {
+    "name": "run_tests",
+    "description": "Run the unittest tests in a Python file and return the output.",
+    "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+}
+
 TOOLS: tuple[ToolDefinition, ...] = (
     LIST_FILES_TOOL,
     READ_FILE_TOOL,
     READ_LINES_TOOL,
     SEARCH_LINES_TOOL,
-    {
-        "name": "write_file",
-        "description": (
-            "Create a file with its full contents. For a requested edit, "
-            "read the existing file first and set overwrite to true."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"},
-                "overwrite": {"type": "boolean"},
-            },
-            "required": ["path", "content"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "run_tests",
-        "description": "Run the unittest tests in a Python file and return the output.",
-        "parameters": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-    },
+    WRITE_FILE_TOOL,
+    TEST_FILE_TOOL,
 )
 
 DIFF_TOOLS: tuple[ToolDefinition, ...] = (
@@ -163,6 +166,17 @@ DIFF_TOOLS: tuple[ToolDefinition, ...] = (
         },
     },
 )
+
+CREATE_FILE_TOOL: ToolDefinition = {
+    "name": "create_file",
+    "description": "Propose the full contents of a new workspace file for approval. Cannot replace an existing file.",
+    "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+        "required": ["path", "content"],
+        "additionalProperties": False,
+    },
+}
 
 SUITE_TEST_TOOL: ToolDefinition = {
     "name": "run_tests",
@@ -219,6 +233,16 @@ DEFAULT_MODEL_CALL_LIMIT = 10
 
 
 @dataclass(frozen=True)
+class InteractiveWorkflow:
+    """Define the evidence and progress messages for one interactive code turn."""
+
+    expects_edit: bool
+    on_tool_result: Callable[[ToolCall, Mapping[str, object]], None]
+    on_create_preview: DiffPreview
+    on_replace_preview: DiffPreview
+
+
+@dataclass(frozen=True)
 class RunSummary:
     model_call_limit: int
     model_calls_made: int
@@ -244,15 +268,20 @@ class HarnessResult:
     summary: RunSummary
     diff_applied: bool = False
     diff_declined: bool = False
+    file_written: bool = False
 
 
 def _available_tools(
-    diff_mode: bool, has_suite: bool, has_semantic_search: bool
+    diff_mode: bool, has_suite: bool, has_semantic_search: bool, *, interactive: bool = False,
 ) -> tuple[ToolDefinition, ...]:
     """Choose the editing tools and any configured semantic search.
     Use the suite runner's argument-free test tool when a suite is selected.
     """
     tools = DIFF_TOOLS if diff_mode else TOOLS
+    if interactive:
+        tools = (*tools, CREATE_FILE_TOOL)
+        if diff_mode:
+            tools = (*tools, WRITE_FILE_TOOL, TEST_FILE_TOOL)
     if has_semantic_search:
         tools = (*tools, SEARCH_CODE_TOOL)
     if not has_suite:
@@ -281,12 +310,15 @@ def run_harness(
     trace: RespanTrace | None = None,
     run_suite: SuiteRunner | None = None,
     semantic_search: SemanticSearch | None = None,
+    workflow: InteractiveWorkflow | None = None,
 ) -> HarnessResult:
     """Run the model's tools and request approval for unified diffs.
     Return the final answer, captured test runs, and whether a diff was applied.
     """
     diff_mode = on_diff_preview is not None
-    tools = _available_tools(diff_mode, run_suite is not None, semantic_search is not None)
+    tools = _available_tools(
+        diff_mode, run_suite is not None, semantic_search is not None, interactive=workflow is not None,
+    )
     if run_suite is not None:
         instructions = (
             DIFF_SYSTEM_PROMPT
@@ -310,15 +342,40 @@ def run_harness(
     )
     if semantic_search is not None:
         instructions += " Use search_code to find Python code by meaning."
+    if workflow is not None:
+        instructions += (
+            " Begin with discovery or reading and base answers on the returned code. "
+            "To create a new file, use list_files first, then use create_file with its full contents. "
+            "Use propose_diff for a patch, or write_file with overwrite=true if the developer "
+            "requests a full replacement. Read the existing file before either kind of edit. "
+            "Propose edits only when requested. Report tests and edits using actual tool results."
+        )
+        if run_suite is None:
+            instructions += (
+                " Use run_tests with the path of a workspace Python test file to verify a change. "
+                "The harness runs it in Docker and reruns the selected file after later edits."
+            )
     messages = [Message("system", instructions), Message("user", prompt)]
     test_runs: list[TestRun] = []
     file_versions: dict[Path, bytes] = {}
     rejected_diffs: set[tuple[str, str]] = set()
     diff_applied = False
+    file_written = False
+    selected_test_file = None
     suite_edit_applied = False
     calls_made = 0
+    discovery_retry = False
+    has_evidence = False
 
     for calls_made in range(1, max_turns + 1):
+        active_tools = tools
+        if workflow is not None:
+            blocked = set()
+            if not file_versions:
+                blocked.update(("propose_diff", "write_file"))
+            if not has_evidence:
+                blocked.add("create_file")
+            active_tools = tuple(tool for tool in tools if tool["name"] not in blocked)
         model_span = (
             trace.span(
                 "model.call",
@@ -334,7 +391,7 @@ def run_harness(
         )
         try:
             with model_span as attributes:
-                reply = model_client(model_id, tuple(messages), tools)
+                reply = model_client(model_id, tuple(messages), active_tools)
                 if attributes is not None and reply.tool_calls:
                     attributes["codepilot.tool_call_ids"] = ",".join(
                         call.id for call in reply.tool_calls
@@ -345,6 +402,18 @@ def run_harness(
                 reason, RunSummary(max_turns, calls_made, reason), tuple(test_runs)
             ) from error
         if not reply.tool_calls:
+            if workflow is not None and (
+                not has_evidence or (workflow.expects_edit and not (file_versions or file_written))
+            ):
+                if discovery_retry or calls_made == max_turns:
+                    reason = "Couldn't inspect the code. No files were changed."
+                    raise HarnessRunError(reason, RunSummary(max_turns, calls_made, reason), tuple(test_runs))
+                discovery_retry = True
+                messages.append(Message("user", "Use a workspace tool now. Read the relevant code before replying."))
+                continue
+            if workflow is not None and workflow.expects_edit and not (diff_applied or file_written):
+                reason = "No edits were applied. No files were changed."
+                raise HarnessRunError(reason, RunSummary(max_turns, calls_made, reason), tuple(test_runs))
             last_test = test_runs[-1] if test_runs else None
             if (
                 suite_edit_applied
@@ -373,7 +442,7 @@ def run_harness(
             summary = RunSummary(
                 max_turns, calls_made, "Model returned a final response"
             )
-            return HarnessResult(reply.content, tuple(test_runs), summary, diff_applied)
+            return HarnessResult(reply.content, tuple(test_runs), summary, diff_applied, file_written=file_written)
 
         messages.append(reply)
         for call in reply.tool_calls:
@@ -392,6 +461,8 @@ def run_harness(
             )
             try:
                 with tool_span as attributes:
+                    if workflow is not None and all(tool["name"] != call.name for tool in active_tools):
+                        raise ValueError(f"Tool is not available at this stage ({call.name})")
                     result = _run_tool(
                         workspace,
                         call,
@@ -400,12 +471,19 @@ def run_harness(
                         on_diff_preview=on_diff_preview,
                         run_suite=run_suite,
                         semantic_search=semantic_search,
+                        workflow=workflow,
                     )
-                    if run_suite is not None and (
-                        result.get("written") is True or result.get("applied") is True
-                    ):
-                        suite_edit_applied = True
-                        result["tests"] = _run_suite(run_suite, test_runs)
+                    file_written = file_written or (
+                        workflow is not None and result.get("written") is True
+                    )
+                    if workflow is not None and run_suite is None and call.name == "run_tests":
+                        selected_test_file = cast(str, call.arguments["path"])
+                    if result.get("written") is True or result.get("applied") is True:
+                        suite_edit_applied = suite_edit_applied or run_suite is not None or workflow is not None
+                        if run_suite is not None:
+                            result["tests"] = _run_suite(run_suite, test_runs)
+                        elif selected_test_file is not None:
+                            result["tests"] = _run_selected_file(workspace, selected_test_file, test_runs)
                     tool_content = json.dumps(result)
                     if attributes is not None:
                         if call.name == "search_lines":
@@ -436,6 +514,10 @@ def run_harness(
                                 )
                             rejected_diffs.add(proposal)
                 tool_content = json.dumps(result)
+            if workflow is not None:
+                if "error" not in result:
+                    has_evidence = True
+                workflow.on_tool_result(call, result)
             if call.name == "propose_diff" and on_diff_preview is not None:
                 diff_applied = diff_applied or result.get("applied") is True
                 if on_diff_result is not None:
@@ -443,11 +525,11 @@ def run_harness(
                     if "error" in result and isinstance(rejected_diff, str):
                         result["rejected_diff"] = rejected_diff
                     on_diff_result(result)
-                if result.get("applied") is False:
-                    summary = RunSummary(max_turns, calls_made, "User declined the change")
-                    return HarnessResult(
-                        "", tuple(test_runs), summary, diff_applied, diff_declined=True
-                    )
+            if result.get("applied") is False:
+                summary = RunSummary(max_turns, calls_made, "User declined the change")
+                return HarnessResult(
+                    "", tuple(test_runs), summary, diff_applied, diff_declined=True, file_written=file_written,
+                )
             messages.append(Message("tool", tool_content, tool_call_id=call.id))
 
     raise HarnessRunError(
@@ -466,12 +548,14 @@ def _run_tool(
     on_diff_preview: DiffPreview | None = None,
     run_suite: SuiteRunner | None = None,
     semantic_search: SemanticSearch | None = None,
+    workflow: InteractiveWorkflow | None = None,
 ) -> dict[str, object]:
     """Validate a model request against the advertised tool schema.
     Dispatch the requested workspace operation and prepare its result.
     """
     tools = _available_tools(
-        on_diff_preview is not None, run_suite is not None, semantic_search is not None
+        on_diff_preview is not None, run_suite is not None, semantic_search is not None,
+        interactive=workflow is not None,
     )
     definition = next((tool for tool in tools if tool["name"] == call.name), None)
     if definition is None:
@@ -502,6 +586,15 @@ def _run_tool(
         return {"matches": semantic_search(workspace, cast(str, call.arguments["query"]))}
 
     path = cast(str, call.arguments["path"])
+    if call.name == "create_file" and workflow is not None:
+        content = cast(str, call.arguments["content"])
+        target = _new_file_target(workspace, path)
+        if workflow.on_create_preview(path, content) is not True:
+            return {"path": path, "applied": False, "reason": "User declined the change."}
+        if _new_file_target(workspace, path) != target:
+            raise ValueError(f"Path changed during approval ({path})")
+        workspace.write_file(path, content)
+        return {"path": path, "written": True}
     if call.name == "read_file":
         target, content, text = workspace.read_file_version(path)
         file_versions[target] = content
@@ -546,9 +639,17 @@ def _run_tool(
     if call.name == "write_file":
         content = cast(str, call.arguments["content"])
         overwrite = cast(bool, call.arguments.get("overwrite", False))
+        if workflow is not None:
+            if not overwrite:
+                raise ValueError("Use create_file for a new file, or set overwrite=true to replace an existing file")
+            if not workspace.replace_file(path, content, file_versions, on_preview=workflow.on_replace_preview):
+                return {"path": path, "applied": False, "reason": "User declined the change."}
+            return {"path": path, "written": True}
         workspace.write_file(path, content, overwrite=overwrite)
         return {"path": path, "written": True}
 
+    if workflow is not None:
+        return _run_selected_file(workspace, path, test_runs)
     result = workspace.run_tests(path)
     test_runs.append(result)
     return {
@@ -556,3 +657,25 @@ def _run_tool(
         "stderr": result.stderr,
         "returncode": result.returncode,
     }
+
+
+def _run_selected_file(workspace: Workspace, path: str, test_runs: list[TestRun]) -> dict[str, object]:
+    """Run one Python test file through the disposable Docker runner.
+    Keep the result in the same history as a full suite run.
+    """
+    result = run_test_file(workspace.root, path)
+    test_runs.append(result)
+    return asdict(result)
+
+def _new_file_target(workspace: Workspace, path: str) -> Path:
+    """Validate a candidate new file before and after previewing its contents.
+    Reject existing files, symbolic aliases and paths outside the workspace.
+    """
+    if not path.strip() or Path(path).is_absolute():
+        raise ValueError("A new file requires a workspace-relative path")
+    target = workspace.resolve_path(path)
+    if target != workspace.root / path or target.exists():
+        raise ValueError(f"Cannot create a file at an existing or noncanonical path ({path})")
+    if not target.parent.is_dir():
+        raise ValueError(f"The new file's parent directory does not exist ({path})")
+    return target

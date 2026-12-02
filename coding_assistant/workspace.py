@@ -335,6 +335,32 @@ class Workspace:
             if approval is not True:
                 return approval
 
+        self._replace_if_current(path, target, expected, updated)
+        return True
+
+    def replace_file(
+        self, path: str, content: str, file_versions: Mapping[Path, bytes],
+        *, on_preview: Callable[[str, str], bool | None],
+    ) -> bool:
+        """Preview the complete replacement of a file already read by the model.
+        Recheck the original bytes before installing the approved replacement.
+        """
+        target = self.resolve_path(path)
+        expected = file_versions.get(target)
+        if expected is None:
+            raise ValueError(f"Read {path} before replacing it")
+        if not target.is_file() or target.read_bytes() != expected:
+            raise ValueError(f"File changed since it was read ({path})")
+        updated = content.encode("utf-8")
+        if on_preview(path, content) is not True:
+            return False
+        self._replace_if_current(path, target, expected, updated)
+        return True
+
+    def _replace_if_current(self, path: str, target: Path, expected: bytes, updated: bytes) -> None:
+        """Stage replacement bytes and install them only over the expected version.
+        Preserve the file mode and record the successful write for undo.
+        """
         with TemporaryDirectory(dir=target.parent) as directory:
             replacement = Path(directory) / target.name
             replacement.write_bytes(updated)
@@ -343,8 +369,7 @@ class Workspace:
                 raise ValueError(f"File changed since it was read ({path})")
             replacement.replace(target)
         if self._on_change is not None:
-            self._on_change(relative, expected, updated)
-        return True
+            self._on_change(target.relative_to(self._root), expected, updated)
 
     def run_tests(self, path: str | Path) -> subprocess.CompletedProcess[str]:
         """Run unittest on an existing Python file with the workspace as cwd.

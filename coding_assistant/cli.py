@@ -2,9 +2,11 @@
 
 import argparse
 import os
+import re
 import sys
 from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from shlex import join
@@ -16,12 +18,14 @@ from .document_cli import run_docs
 from .harness import (
     DEFAULT_MODEL_CALL_LIMIT,
     HarnessRunError,
+    InteractiveWorkflow,
     RunSummary,
     TestRun,
+    ToolCall,
     run_harness,
 )
 from .ollama_client import DEFAULT_EMBEDDING_MODEL, OllamaClient
-from .openrouter_client import OpenRouterClient
+from .openrouter_client import DEFAULT_OPENROUTER_MODEL, OpenRouterClient
 from .replay_client import ReplayClient
 from .respan_tracing import RespanExportError, RespanTrace
 from .run_changes import RunChanges
@@ -38,6 +42,34 @@ def _confirm_diff(path: str, diff: str) -> bool:
     print(diff, end="" if diff.endswith("\n") else "\n", flush=True)
     try:
         return input("Apply these changes? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _confirm_creation(path: str, content: str) -> bool:
+    """Preview the exact text proposed for a new file.
+    Require an explicit confirmation before the harness writes it.
+    """
+    print(f"Proposed new file {path!r}")
+    return _confirm_contents(content, "Create this file? [y/N] ")
+
+
+def _confirm_replacement(path: str, content: str) -> bool:
+    """Identify a full-file replacement and show the proposed contents.
+    Require separate approval before the existing file is overwritten.
+    """
+    print(f"Proposed full replacement for {path!r}")
+    return _confirm_contents(content, "Replace this file? [y/N] ")
+
+
+def _confirm_contents(content: str, prompt: str) -> bool:
+    """Print proposed file contents with terminal control characters escaped.
+    Return whether the user explicitly accepted the write.
+    """
+    preview = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda match: ascii(match[0])[1:-1], content)
+    print(preview, end="" if preview.endswith("\n") else "\n", flush=True)
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
     except EOFError:
         return False
 
@@ -148,7 +180,7 @@ def _print_test_runs(test_runs: tuple[TestRun, ...]) -> None:
                     print(output.rstrip("\n"))
 
 
-def _print_run_changes(changes: RunChanges, test_runs: tuple[TestRun, ...]) -> None:
+def _print_run_changes(changes: RunChanges, test_runs: tuple[TestRun, ...] | None = None) -> None:
     """Print net applied changes alongside the latest available test result.
     Keep the file list visible even if Git cannot render the unified diff.
     """
@@ -166,6 +198,8 @@ def _print_run_changes(changes: RunChanges, test_runs: tuple[TestRun, ...]) -> N
     else:
         if diff:
             print(diff, end="")
+    if test_runs is None:
+        return
     if not test_runs:
         print("Last test run: no tests ran.")
         return
@@ -215,12 +249,143 @@ def _run_undo(arguments: list[str]) -> int:
         return 1
 
 
+@dataclass(frozen=True)
+class _CodeSettings:
+    """Keep the selected workspace, model and tests between chat turns."""
+
+    workspace: Path
+    model: str
+    suite: Path | None
+
+
+_EDIT_REQUEST = re.compile(
+    r"^(?:(?:please|can you|could you|would you|i want to)\s+)*"
+    r"(?:add|change|create|fix|implement|modify|remove|rename|replace|refactor|update)\b", re.IGNORECASE,
+)
+
+
+def _ask_code_settings(previous: _CodeSettings | None) -> _CodeSettings:
+    """Read and validate code settings at the terminal.
+    Retain the previous workspace and model when their inputs are blank.
+    """
+    default_root = previous.workspace if previous is not None else Path.cwd()
+    root = Workspace(input(f"Workspace directory [{default_root}] > ").strip() or default_root).root
+    default_model = previous.model if previous is not None else DEFAULT_OPENROUTER_MODEL
+    model = input(f"OpenRouter model [{default_model}] > ").strip() or default_model
+    suite_input = input("Test suite directory (Enter to skip) > ").strip()
+    suite = _test_suite_directory(suite_input) if suite_input else None
+    if suite is not None and (suite.is_relative_to(root) or root.is_relative_to(suite)):
+        raise ValueError("The test suite must be separate from the editable workspace.")
+    return _CodeSettings(root, model, suite)
+
+
+def _print_code_progress(call: ToolCall, result: Mapping[str, object]) -> None:
+    """Show verified discovery actions without printing source contents.
+    Reuse the existing preview and result output for patches.
+    """
+    if call.name in ("create_file", "write_file"):
+        verb = "Created" if call.name == "create_file" else "Replaced"
+        if result.get("written") is True:
+            print(f"{verb} {call.arguments.get('path')!r}.")
+        elif "error" in result:
+            print(f"Write failed. {result['error']}", file=sys.stderr)
+        elif result.get("applied") is False:
+            print("User declined the change.")
+        return
+    if "error" in result or call.name == "propose_diff":
+        return
+    if call.name in ("search_lines", "search_code", "list_files"):
+        items = result.get("files" if call.name == "list_files" else "matches")
+        if isinstance(items, list):
+            print(f"  {call.name} returned {len(items)} results.", flush=True)
+    elif call.name in ("read_file", "read_lines"):
+        print(f"  Read {call.arguments.get('path')!r}.", flush=True)
+
+
+class _CodeSession:
+    def __init__(self) -> None:
+        """Start a code session with no workspace or model selected.
+        Keep the latest settings and changes for when the user returns from documents.
+        """
+        self._settings: _CodeSettings | None = None
+        self._latest: RunChanges | None = None
+
+    def run(self, first_request: str) -> bool:
+        """Handle code chat requests using the CLI's existing harness runner.
+        Return true to exit Dobby or false to return to document chat.
+        """
+        parser = argparse.ArgumentParser(prog="dobby code")
+        if self._settings is None and not self._configure():
+            return False
+        print("Code mode. Type a request, /settings, /changes, /undo, /docs or /exit.")
+        while True:
+            settings = self._settings
+            if settings is None:
+                return False
+            if first_request:
+                question, first_request = first_request, ""
+                print(f"Code > {question}")
+            else:
+                question = input("Code > ").strip()
+            if question == "/exit":
+                return True
+            if question == "/docs":
+                return False
+            if question == "/settings":
+                self._configure()
+            elif question.casefold().rstrip("?.") in ("/changes", "show me what changed"):
+                if self._latest is None:
+                    print("No code changes recorded in this session.")
+                else:
+                    _print_run_changes(self._latest)
+            elif question == "/undo":
+                if _run_undo(["--workspace", str(settings.workspace)]) == 0:
+                    self._latest = None
+            elif question.startswith("/"):
+                print("Available commands: /settings, /changes, /undo, /docs, /exit.")
+            elif question:
+                api_key = os.environ.get("OPENROUTER_API_KEY", "")
+                if not api_key.strip():
+                    print("Code mode requires OPENROUTER_API_KEY. Launch Dobby with your key loaded.", file=sys.stderr)
+                    continue
+                args = argparse.Namespace(
+                    model=settings.model, replay=None, edit_mode="diff", test_suite=settings.suite,
+                    prompt=question, max_model_calls=DEFAULT_MODEL_CALL_LIMIT,
+                    debug_diffs=False, show_changes=True,
+                )
+                print("Dobby: Inspecting the project…", flush=True)
+                changes = RunChanges()
+                workflow = InteractiveWorkflow(
+                    _EDIT_REQUEST.match(question) is not None, _print_code_progress, _confirm_creation,
+                    _confirm_replacement,
+                )
+                _execute_run(parser, args, settings.workspace, api_key, changes=changes, workflow=workflow)
+                if changes.files():
+                    self._latest = changes
+
+    def _configure(self) -> bool:
+        """Prompt for code settings and show the selected values.
+        Keep any previous settings if the new values are invalid.
+        """
+        try:
+            settings = _ask_code_settings(self._settings)
+        except (OSError, RuntimeError, ValueError, argparse.ArgumentTypeError) as error:
+            print(f"dobby code: {error}", file=sys.stderr)
+            return False
+        self._settings = settings
+        self._latest = None
+        print(f"Code workspace: {str(settings.workspace)!r}")
+        print(f"OpenRouter model: {settings.model!r}")
+        print(f"Test suite: {str(settings.suite)!r}" if settings.suite else "Test suite: not configured")
+        return True
+
+
 def main() -> int:
     """Validate the terminal request and run it through the harness.
     Display the model response and tests, and return the command's status.
     """
     if len(sys.argv) == 1:
-        return run_docs([])
+        return run_docs([], code_mode=_CodeSession().run)
     if sys.argv[1:2] == ["docs"]:
         return run_docs(sys.argv[2:])
     if sys.argv[1:2] == ["undo"]:
@@ -326,17 +491,28 @@ def main() -> int:
     if args.test_suite is not None:
         print(f"Test suite: {args.test_suite}")
 
+    return _execute_run(parser, args, workspace, api_key)
+
+
+def _execute_run(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, workspace: Path, api_key: str,
+    *, changes: RunChanges | None = None, workflow: InteractiveWorkflow | None = None,
+) -> int:
+    """Use the same edit lock, undo history, and tracing for CLI and chat.
+    Record successful writes even if the run is interrupted.
+    """
     respan_key = (
         os.environ.get("RESPAN_API_KEY", "").strip() if args.replay is None else ""
     )
     trace = RespanTrace(respan_key) if respan_key else None
     exit_code = 1
-    changes = RunChanges()
+    if changes is None:
+        changes = RunChanges()
     try:
         store = UndoStore(workspace)
         with store.locked():
             try:
-                exit_code = _run_command(parser, args, workspace, api_key, trace, changes)
+                exit_code = _run_command(parser, args, workspace, api_key, trace, changes, workflow=workflow)
             finally:
                 try:
                     store.save(changes.files())
@@ -362,6 +538,8 @@ def _run_command(
     api_key: str,
     trace: RespanTrace | None,
     changes: RunChanges,
+    *,
+    workflow: InteractiveWorkflow | None = None,
 ) -> int:
     """Run the validated request and report its summary, tests, and metrics.
     Return a shell status that reflects the edit and test results.
@@ -401,6 +579,7 @@ def _run_command(
                 if suite is not None
                 else None,
                 semantic_search=semantic_search,
+                **({"workflow": workflow} if workflow is not None else {}),
             )
         if replay is not None and not replay.finished and not result.diff_declined:
             reason = "The harness finished before consuming every replay step"
@@ -427,7 +606,9 @@ def _run_command(
         _print_run_metrics(client, elapsed)
         if args.show_changes:
             _print_run_changes(changes, test_runs)
-        parser.exit(1)
+        if workflow is None:
+            parser.exit(1)
+        return 1
 
     elapsed = perf_counter() - started_at
     last_test = result.test_runs[-1] if result.test_runs else None
@@ -438,7 +619,10 @@ def _run_command(
             if last_test.unverified_reason
             else "Verification: tests failed."
         )
-    elif result.response:
+    elif workflow is not None and (result.diff_applied or result.file_written) and last_test is None:
+        reason = "no test file or suite ran" if args.test_suite is None else "no test result available"
+        print(f"Verification: unverified ({reason}).")
+    elif result.response and (workflow is None or not (result.diff_applied or result.file_written)):
         print(result.response)
     _print_test_runs(result.test_runs)
     _print_run_summary(result.summary)
@@ -446,6 +630,8 @@ def _run_command(
     if args.show_changes:
         _print_run_changes(changes, result.test_runs)
 
-    if result.diff_declined or (diff_mode and not result.diff_applied):
+    if result.diff_declined or (
+        diff_mode and not (result.diff_applied or result.file_written) and (workflow is None or workflow.expects_edit)
+    ):
         return 1
     return int(suite_failed or bool(last_test and last_test.returncode))
