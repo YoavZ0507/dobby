@@ -2,9 +2,7 @@
 
 **A coding assistant for your terminal.** Dobby finds the relevant code, previews edits for approval, and runs tests in Docker. You can inspect an applied change or undo the last run in a workspace.
 
-![Dobby terminal output showing a proposed patch, an approved edit, and a passing Docker test](docs/dobby-terminal.png)
-
-_Terminal output captured from Dobby using a local model replay._
+![Dobby's ASCII portrait on the terminal welcome screen](docs/dobby-terminal.png)
 
 ## Quick start
 
