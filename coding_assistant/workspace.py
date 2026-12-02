@@ -240,7 +240,7 @@ class Workspace:
         """Read a workspace file once and keep its original bytes.
         Return the resolved path, exact bytes, and text from that same read.
         """
-        target = self._resolve_path(path)
+        target = self.resolve_path(path)
         content = target.read_bytes()
         text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         return target, content, text
@@ -249,7 +249,7 @@ class Workspace:
         self, path: str | Path, content: str, *, overwrite: bool = False
     ) -> None:
         """Create a UTF-8 file, or explicitly allow full replacement."""
-        target = self._resolve_path(path)
+        target = self.resolve_path(path)
         mode = "w" if overwrite else "x"
         with target.open(mode, encoding="utf-8", newline="") as file:
             file.write(content)
@@ -265,7 +265,7 @@ class Workspace:
         """Validate one textual patch against the exact version the model read.
         Request approval when configured and replace the target only after approval.
         """
-        target = self._resolve_path(path)
+        target = self.resolve_path(path)
         expected = file_versions.get(target)
         if expected is None:
             raise ValueError(f"Read {path} before proposing a diff")
@@ -323,7 +323,7 @@ class Workspace:
             replacement = Path(directory) / target.name
             replacement.write_bytes(updated)
             replacement.chmod(stat.S_IMODE(target.stat().st_mode))
-            if self._resolve_path(path) != target or target.read_bytes() != expected:
+            if self.resolve_path(path) != target or target.read_bytes() != expected:
                 raise ValueError(f"File changed since it was read ({path})")
             replacement.replace(target)
         return True
@@ -332,7 +332,7 @@ class Workspace:
         """Run unittest on an existing Python file with the workspace as cwd.
         Treat zero tests as failure. The file runs with the caller's permissions.
         """
-        test_file = self._resolve_path(path)
+        test_file = self.resolve_path(path)
         if test_file.suffix != ".py" or not test_file.is_file():
             raise ValueError("Test path must point to an existing Python file")
 
@@ -350,7 +350,10 @@ class Workspace:
             timeout=30,
         )
 
-    def _resolve_path(self, path: str | Path) -> Path:
+    def resolve_path(self, path: str | Path) -> Path:
+        """Resolve a path against the current workspace.
+        Reject paths whose resolved destination leaves the workspace.
+        """
         target = (self._root / path).resolve()
         if not target.is_relative_to(self._root):
             raise ValueError(f"Path is outside the workspace ({path})")

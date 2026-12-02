@@ -7,6 +7,9 @@ name = "dobby"
 version = "0.1.0"
 description = "A terminal coding assistant for editing and testing a project."
 requires-python = ">=3.10"
+dependencies = [
+    "pypdf>=6",
+]
 
 [project.scripts]
 dobby = "coding_assistant.cli:main"
