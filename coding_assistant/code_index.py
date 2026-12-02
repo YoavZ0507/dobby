@@ -4,11 +4,11 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .code_blocks import collect_code_blocks
+from .embedding_similarity import is_valid_vector
 from .workspace import Workspace
 
 _CACHE_VERSION = 1
@@ -48,7 +48,7 @@ def refresh_code_index(
     pending = {digest: block.text for block, digest in blocks if digest not in vectors}
     if pending:
         new_vectors = embed(list(pending.values()))
-        if len(new_vectors) != len(pending) or not all(map(_valid_vector, new_vectors)):
+        if len(new_vectors) != len(pending) or not all(map(is_valid_vector, new_vectors)):
             raise ValueError("Expected one finite embedding vector per code block")
         vectors.update(zip(pending, new_vectors, strict=True))
 
@@ -96,21 +96,9 @@ def _read_cache(path: Path, model_id: str) -> dict:
         if (
             not isinstance(entry, dict)
             or not isinstance(entry.get("content_hash"), str)
-            or not _valid_vector(entry.get("vector"))
+            or not is_valid_vector(entry.get("vector"))
         ):
             return {}
     if len({len(entry["vector"]) for entry in entries}) > 1:
         return {}
     return payload
-
-
-def _valid_vector(vector: object) -> bool:
-    """Check that a cached or generated embedding has finite numeric entries.
-    Reject empty vectors and boolean values before reusing them.
-    """
-    if not isinstance(vector, list) or not vector:
-        return False
-    try:
-        return all(type(value) in (int, float) and isfinite(value) for value in vector)
-    except OverflowError:
-        return False

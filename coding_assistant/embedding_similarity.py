@@ -1,7 +1,19 @@
 """Vector operations shared by code and document search."""
 
 from collections.abc import Sequence
-from math import fsum, hypot
+from math import fsum, hypot, isfinite
+
+
+def is_valid_vector(vector: object) -> bool:
+    """Check that an embedding has finite numeric entries.
+    Reject empty vectors and boolean values before using them.
+    """
+    if not isinstance(vector, list) or not vector:
+        return False
+    try:
+        return all(type(value) in (int, float) and isfinite(value) for value in vector)
+    except OverflowError:
+        return False
 
 
 def unit_vector(vector: Sequence[float]) -> list[float]:

@@ -1,6 +1,7 @@
 """Read local document text with source locations."""
 
 from dataclasses import dataclass
+from io import BytesIO
 from itertools import groupby
 from pathlib import Path
 
@@ -8,6 +9,8 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from .workspace import Workspace
+
+DOCUMENT_SUFFIXES = {".pdf", ".txt", ".md", ".markdown"}
 
 
 @dataclass(frozen=True)
@@ -35,28 +38,36 @@ def extract_document(workspace: Workspace, path: str | Path) -> DocumentText:
     """
     target = workspace.resolve_path(path)
     relative = target.relative_to(workspace.root).as_posix()
-    match target.suffix.lower():
-        case ".pdf":
-            sections, pages_without_text = _read_pdf(target)
-            return DocumentText(relative, sections, pages_without_text)
-        case ".txt" | ".md" | ".markdown":
-            source = workspace.read_file(target).removeprefix("\ufeff")
-            return DocumentText(relative, _text_sections(source))
-        case _:
-            raise ValueError(f"Unsupported document format ({relative}). Use PDF, TXT, or Markdown.")
+    if target.suffix.lower() not in DOCUMENT_SUFFIXES:
+        raise ValueError(f"Unsupported document format ({relative}). Use PDF, TXT, or Markdown.")
+    return extract_document_bytes(relative, target.read_bytes())
 
 
-def _read_pdf(target: Path) -> tuple[tuple[DocumentSection, ...], tuple[int, ...]]:
+def extract_document_bytes(path: str, content: bytes) -> DocumentText:
+    """Extract text from an already-read document snapshot.
+    Keep the supplied relative path and preserve original source locations.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix == ".pdf":
+        sections, pages_without_text = _read_pdf(path, content)
+        return DocumentText(path, sections, pages_without_text)
+    if suffix not in DOCUMENT_SUFFIXES:
+        raise ValueError(f"Unsupported document format ({path}). Use PDF, TXT, or Markdown.")
+    source = content.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    return DocumentText(path, _text_sections(source))
+
+
+def _read_pdf(path: str, content: bytes) -> tuple[tuple[DocumentSection, ...], tuple[int, ...]]:
     """Extract one section per PDF page with a usable text layer.
     Keep original page numbers and report which pages had no extractable text.
     """
     sections = []
     pages_without_text = []
     try:
-        with target.open("rb") as stream:
+        with BytesIO(content) as stream:
             reader = PdfReader(stream)
             if reader.is_encrypted:
-                raise ValueError(f"Cannot extract text from encrypted PDF ({target.name})")
+                raise ValueError(f"Cannot extract text from encrypted PDF ({path})")
             for number, page in enumerate(reader.pages, 1):
                 text = page.extract_text().strip()
                 if text:
@@ -64,7 +75,7 @@ def _read_pdf(target: Path) -> tuple[tuple[DocumentSection, ...], tuple[int, ...
                 else:
                     pages_without_text.append(number)
     except PdfReadError as error:
-        raise ValueError(f"Cannot extract text from PDF ({target.name}): {error}") from error
+        raise ValueError(f"Cannot extract text from PDF ({path}): {error}") from error
     return tuple(sections), tuple(pages_without_text)
 
 
