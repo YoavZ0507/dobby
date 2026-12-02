@@ -73,7 +73,7 @@ class CliFormatTests(unittest.TestCase):
             make_client.return_value.usage_totals.return_value = (None, None)
             self.assertEqual(main(), 0)
 
-        make_workspace.assert_called_once_with(workspace.resolve())
+        make_workspace.assert_called_once_with(workspace.resolve(), on_change=ANY)
         make_client.assert_called_once_with("test-key")
         run.assert_called_once_with(
             make_workspace.return_value,
@@ -370,6 +370,7 @@ class ConverterTests(unittest.TestCase):
                     "test-model",
                     "--workspace",
                     directory,
+                    "--show-changes",
                     "Create a kilometers-to-miles converter.",
                 ]
                 with (
@@ -400,6 +401,7 @@ class ConverterTests(unittest.TestCase):
                 output = stdout.getvalue()
                 self.assertIn("Created the converter.", output)
                 self.assertIn(f"Unit test run 1 (exit code {status})", output)
+                self.assertIn(f"Last test run: exit code {status}.", output)
                 self.assertIn("Ran 1 test", output)
                 self.assertIn(
                     "Run summary\n  Model call limit: 10\n  Model calls made: 3\n"
@@ -407,7 +409,7 @@ class ConverterTests(unittest.TestCase):
                     output,
                 )
                 self.assertTrue(
-                    output.endswith(
+                    output.split("\nChanges applied in this run\n", 1)[0].endswith(
                         "Run metrics\n  Output tokens: 450\n"
                         "  Elapsed time: 4.27 s\n  Cost: $0.0016\n"
                     )
@@ -514,6 +516,68 @@ class ConverterTests(unittest.TestCase):
                     f"\nRun metrics\n  Output tokens: {tokens}\n"
                     "  Elapsed time: 4.27 s\n  Cost: $0.00\n",
                 )
+
+    def test_show_changes_combines_applied_patches_and_omits_declined_patch(self) -> None:
+        """Apply two patches to an already edited file before declining a third.
+        Show the original-to-final diff even when the run stops on the declined patch.
+        """
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "converter.py"
+            target.write_text("# My local edit\nvalue = 1\n", encoding="utf-8")
+            responses = []
+            for before, after in ((1, 2), (2, 3), (3, 4)):
+                diff = f"--- a/converter.py\n+++ b/converter.py\n@@ -2 +2 @@\n-value = {before}\n+value = {after}\n"
+                responses.extend((
+                    self.tool_response("read_file", {"path": "converter.py"}),
+                    self.tool_response("propose_diff", {"path": "converter.py", "diff": diff}),
+                ))
+            argv = [
+                "dobby", "--model", "test-model", "--workspace", directory,
+                "--edit-mode", "diff", "--show-changes", "Update the value.",
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch("coding_assistant.openrouter_client.urlopen", side_effect=responses),
+                patch("builtins.input", side_effect=["yes", "yes", "no"]),
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                self.assertEqual(main(), 1)
+            self.assertEqual(target.read_text(encoding="utf-8"), "# My local edit\nvalue = 3\n")
+            report = stdout.getvalue().split("Changes applied in this run\n", 1)[1]
+            self.assertIn("Modified: 'converter.py'", report)
+            self.assertIn("-value = 1\n+value = 3\n", report)
+            self.assertNotIn("+# My local edit", report)
+            self.assertNotIn("value = 2", report)
+            self.assertNotIn("value = 4", report)
+            self.assertIn("Last test run: no tests ran.", report)
+
+    def test_show_changes_reports_created_file_after_call_limit(self) -> None:
+        """Stop the run after a full-file write and before the next model call.
+        Report the created file and the real diff despite the failed run.
+        """
+        with TemporaryDirectory() as directory:
+            argv = [
+                "dobby", "--model", "test-model", "--workspace", directory,
+                "--show-changes", "--max-model-calls", "1", "Create a file.",
+            ]
+            reply = self.tool_response("write_file", {"path": "demo.py", "content": "value = 1\n"})
+            with (
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+                patch("coding_assistant.openrouter_client.urlopen", return_value=reply),
+                redirect_stdout(StringIO()) as stdout,
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                main()
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual((Path(directory) / "demo.py").read_text(encoding="utf-8"), "value = 1\n")
+            self.assertIn("Stop reason: Model call limit reached", stdout.getvalue())
+            report = stdout.getvalue().split("Changes applied in this run\n", 1)[1]
+            self.assertIn("Created: 'demo.py'", report)
+            self.assertIn("--- /dev/null\n+++ after/demo.py\n", report)
+            self.assertIn("+value = 1\n", report)
 
     def test_cli_explains_why_a_patch_was_rejected_before_approval(self) -> None:
         """Send a patch whose context does not match the target file.

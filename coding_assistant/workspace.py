@@ -138,10 +138,16 @@ def _diff_with_old_eof_marker(diff: str, original: bytes) -> bytes | None:
 
 
 class Workspace:
-    def __init__(self, root: str | Path) -> None:
+    def __init__(
+        self, root: str | Path, *, on_change: Callable[[Path, bytes | None, bytes], None] | None = None,
+    ) -> None:
+        """Resolve the workspace root and verify it is a directory.
+        Optionally report each successful edit with its before and after contents.
+        """
         self._root = Path(root).expanduser().resolve()
         if not self._root.is_dir():
             raise NotADirectoryError(self._root)
+        self._on_change = on_change
 
     @property
     def root(self) -> Path:
@@ -248,11 +254,21 @@ class Workspace:
     def write_file(
         self, path: str | Path, content: str, *, overwrite: bool = False
     ) -> None:
-        """Create a UTF-8 file, or explicitly allow full replacement."""
+        """Create a UTF-8 file, or explicitly allow full replacement.
+        Report successful writes when change tracking is enabled.
+        """
         target = self.resolve_path(path)
+        before = None
+        if self._on_change is not None and overwrite:
+            try:
+                before = target.read_bytes()
+            except FileNotFoundError:
+                pass
         mode = "w" if overwrite else "x"
         with target.open(mode, encoding="utf-8", newline="") as file:
             file.write(content)
+        if self._on_change is not None:
+            self._on_change(target.relative_to(self._root), before, content.encode("utf-8"))
 
     def apply_diff(
         self,
@@ -326,6 +342,8 @@ class Workspace:
             if self.resolve_path(path) != target or target.read_bytes() != expected:
                 raise ValueError(f"File changed since it was read ({path})")
             replacement.replace(target)
+        if self._on_change is not None:
+            self._on_change(relative, expected, updated)
         return True
 
     def run_tests(self, path: str | Path) -> subprocess.CompletedProcess[str]:

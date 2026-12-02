@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from shlex import join
+from subprocess import TimeoutExpired
 from time import perf_counter
 
 from .code_search import search_code
@@ -23,7 +24,9 @@ from .ollama_client import DEFAULT_EMBEDDING_MODEL, OllamaClient
 from .openrouter_client import OpenRouterClient
 from .replay_client import ReplayClient
 from .respan_tracing import RespanExportError, RespanTrace
+from .run_changes import RunChanges
 from .suite_runner import SuiteResult, run_test_suite, snapshot_test_suite
+from .undo_store import UndoStore, checked_file
 from .workspace import Workspace
 
 
@@ -145,6 +148,73 @@ def _print_test_runs(test_runs: tuple[TestRun, ...]) -> None:
                     print(output.rstrip("\n"))
 
 
+def _print_run_changes(changes: RunChanges, test_runs: tuple[TestRun, ...]) -> None:
+    """Print net applied changes alongside the latest available test result.
+    Keep the file list visible even if Git cannot render the unified diff.
+    """
+    print("\nChanges applied in this run")
+    files = changes.files()
+    if not files:
+        print("  No net file changes.")
+    for path, (before, _) in files.items():
+        status = "Created" if before is None else "Modified"
+        print(f"  {status}: {path.as_posix()!r}")
+    try:
+        diff = changes.diff()
+    except (OSError, RuntimeError, TimeoutExpired) as error:
+        print(f"  Diff unavailable: {error}")
+    else:
+        if diff:
+            print(diff, end="")
+    if not test_runs:
+        print("Last test run: no tests ran.")
+        return
+    last_test = test_runs[-1]
+    if isinstance(last_test, SuiteResult):
+        if last_test.unverified_reason:
+            print(f"Last test run: unverified ({last_test.unverified_reason}).")
+        else:
+            print(f"Last test run: {last_test.passed} passed, {last_test.failed} failed.")
+    else:
+        print(f"Last test run: exit code {last_test.returncode}.")
+
+
+def _run_undo(arguments: list[str]) -> int:
+    """Preview and undo the latest workspace edit after user approval.
+    Keep the operation local and report any conflicting file edits.
+    """
+    parser = argparse.ArgumentParser(prog="dobby undo", description="Undo Dobby's latest edits in a workspace.")
+    parser.add_argument("--workspace", type=Path, default=Path("."), help="Defaults to the current directory.")
+    args = parser.parse_args(arguments)
+    try:
+        workspace = Workspace(args.workspace)
+        store = UndoStore(workspace.root)
+        with store.locked():
+            entries = store.load()
+            if not entries:
+                print("No Dobby run to undo in this workspace.")
+                return 1
+            for entry in entries:
+                checked_file(workspace, entry)
+            for entry in entries:
+                action = "Remove" if entry.before is None else "Restore"
+                print(f"{action}: {entry.path.as_posix()!r}")
+            if input("Undo these changes? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("Undo cancelled.")
+                return 1
+            store.restore(workspace, entries)
+            print(f"Undid Dobby's changes in {len(entries)} files.")
+            return 0
+    except EOFError:
+        print("Undo cancelled.")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        return 1
+
+
 def main() -> int:
     """Validate the terminal request and run it through the harness.
     Display the model response and tests, and return the command's status.
@@ -153,11 +223,13 @@ def main() -> int:
         return run_docs([])
     if sys.argv[1:2] == ["docs"]:
         return run_docs(sys.argv[2:])
+    if sys.argv[1:2] == ["undo"]:
+        return _run_undo(sys.argv[2:])
 
     parser = argparse.ArgumentParser(
         prog="dobby",
         description="Accept a coding request for a project workspace.",
-        epilog="Run 'dobby' to chat or 'dobby docs --help' for document search options.",
+        epilog="Run 'dobby' to chat, 'dobby docs --help' to search, or 'dobby undo --help' to undo edits.",
     )
     model_source = parser.add_mutually_exclusive_group()
     model_source.add_argument("--model", help="Model ID to use when running the agent.")
@@ -201,6 +273,11 @@ def main() -> int:
         "--debug-diffs",
         action="store_true",
         help="Print rejected diff text and its validation error in the terminal.",
+    )
+    parser.add_argument(
+        "--show-changes",
+        action="store_true",
+        help="Show the net changes applied during the run and the last test result.",
     )
     parser.add_argument(
         "prompt", nargs="?", help="What you want the assistant to build or change."
@@ -254,8 +331,21 @@ def main() -> int:
     )
     trace = RespanTrace(respan_key) if respan_key else None
     exit_code = 1
+    changes = RunChanges()
     try:
-        exit_code = _run_command(parser, args, workspace, api_key, trace)
+        store = UndoStore(workspace)
+        with store.locked():
+            try:
+                exit_code = _run_command(parser, args, workspace, api_key, trace, changes)
+            finally:
+                try:
+                    store.save(changes.files())
+                except (OSError, ValueError) as error:
+                    print(f"{parser.prog}: warning: could not save undo record: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        exit_code = 130
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"{parser.prog}: error: {error}", file=sys.stderr)
     finally:
         if trace is not None:
             try:
@@ -271,6 +361,7 @@ def _run_command(
     workspace: Path,
     api_key: str,
     trace: RespanTrace | None,
+    changes: RunChanges,
 ) -> int:
     """Run the validated request and report its summary, tests, and metrics.
     Return a shell status that reflects the edit and test results.
@@ -296,7 +387,7 @@ def _run_command(
         )
         with suite_context as suite:
             result = run_harness(
-                Workspace(workspace),
+                Workspace(workspace, on_change=changes.record),
                 model_id,
                 args.prompt,
                 model_client,
@@ -325,8 +416,8 @@ def _run_command(
     except (OSError, RuntimeError) as error:
         elapsed = perf_counter() - started_at
         print(f"{parser.prog}: error: {error}", file=sys.stderr)
-        if isinstance(error, HarnessRunError):
-            _print_test_runs(error.test_runs)
+        test_runs = error.test_runs if isinstance(error, HarnessRunError) else ()
+        _print_test_runs(test_runs)
         summary = (
             error.summary
             if isinstance(error, HarnessRunError)
@@ -334,6 +425,8 @@ def _run_command(
         )
         _print_run_summary(summary)
         _print_run_metrics(client, elapsed)
+        if args.show_changes:
+            _print_run_changes(changes, test_runs)
         parser.exit(1)
 
     elapsed = perf_counter() - started_at
@@ -350,6 +443,8 @@ def _run_command(
     _print_test_runs(result.test_runs)
     _print_run_summary(result.summary)
     _print_run_metrics(client, elapsed)
+    if args.show_changes:
+        _print_run_changes(changes, result.test_runs)
 
     if result.diff_declined or (diff_mode and not result.diff_applied):
         return 1
