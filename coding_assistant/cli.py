@@ -11,6 +11,7 @@ from shlex import join
 from time import perf_counter
 
 from .code_search import search_code
+from .document_cli import run_docs
 from .harness import (
     DEFAULT_MODEL_CALL_LIMIT,
     HarnessRunError,
@@ -148,9 +149,15 @@ def main() -> int:
     """Validate the terminal request and run it through the harness.
     Display the model response and tests, and return the command's status.
     """
+    if len(sys.argv) == 1:
+        return run_docs([])
+    if sys.argv[1:2] == ["docs"]:
+        return run_docs(sys.argv[2:])
+
     parser = argparse.ArgumentParser(
         prog="dobby",
         description="Accept a coding request for a project workspace.",
+        epilog="Run 'dobby' to chat or 'dobby docs --help' for document search options.",
     )
     model_source = parser.add_mutually_exclusive_group()
     model_source.add_argument("--model", help="Model ID to use when running the agent.")

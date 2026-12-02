@@ -4,13 +4,64 @@ from collections.abc import Sequence
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from coding_assistant.document_chat import DocumentChat
 from coding_assistant.document_folder import find_documents
 from coding_assistant.workspace import Workspace
 
 
 class DocumentFolderTests(unittest.TestCase):
+    def test_content_deadline_keeps_matches_from_already_examined_files(self) -> None:
+        """Expire the deadline after examining the first document.
+        Keep its match and report the scan as partial.
+        """
+        with TemporaryDirectory() as directory:
+            workspace = Workspace(Path(directory))
+            workspace.write_file("a.md", "Dijkstra starts from a source vertex.")
+            workspace.write_file("b.md", "Dijkstra uses a priority queue.")
+            with patch("coding_assistant.document_folder.monotonic", side_effect=[1.0, 15.0]):
+                result = find_documents(workspace, "Dijkstra", deadline=15.0)
+            self.assertEqual(result.documents_examined, 1)
+            self.assertEqual([item.path for item in result.documents], ["a.md"])
+            self.assertIn("results may be incomplete", result.issues[0].reason)
+
+    def test_chat_search_uses_names_first_and_limits_content_fallback(self) -> None:
+        """Search first for a matching filename and then for a topic found only in text.
+        Verify the fast path opens no files and the fallback reports partial coverage.
+        """
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "algorithms.pdf").write_bytes(b"not a PDF")
+            (root / "b.md").write_text("Dijkstra uses a priority queue.", encoding="utf-8")
+            (root / "c.md").write_text("More about Dijkstra.", encoding="utf-8")
+            workspace = Workspace(root)
+            model = Mock()
+            embed = Mock(return_value=[[1.0, 0.0]])
+            session = DocumentChat((workspace,), model, embed)
+            for query in ("algorithms", "Dijkstra"):
+                model.side_effect = [
+                    {"role": "assistant", "tool_calls": [{"function": {
+                        "name": "find_documents", "arguments": {"query": query},
+                    }}]},
+                    {"role": "assistant", "content": "Search finished."},
+                ]
+                with patch("coding_assistant.document_chat._MAX_CONTENT_FILES", 2):
+                    reply = session.ask(f"Find documents about {query}")
+                self.assertFalse(reply.errors)
+                _, result = reply.sources[0]
+                if query == "algorithms":
+                    self.assertTrue(result.filenames_only)
+                    self.assertEqual([item.path for item in result.documents], ["algorithms.pdf"])
+                    self.assertFalse(result.issues)
+                    self.assertFalse((root / ".dobby").exists())
+                    embed.assert_not_called()
+                else:
+                    self.assertFalse(result.filenames_only)
+                    self.assertEqual(result.documents_examined, 2)
+                    self.assertEqual([item.path for item in result.documents], ["b.md"])
+                    self.assertTrue(any("stopped at its limit" in issue.reason for issue in result.issues))
+
     def test_finds_unique_files_and_refreshes_only_changed_embeddings(self) -> None:
         """Search file names and content, then edit, add and delete documents.
         Check grouping, persisted vectors, private cache permissions and coverage.

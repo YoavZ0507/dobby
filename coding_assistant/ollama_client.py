@@ -1,4 +1,4 @@
-"""Local Ollama adapter for producing code and query embeddings."""
+"""Local Ollama adapter for embeddings and tool-capable chat."""
 
 import json
 from collections.abc import Sequence
@@ -7,15 +7,16 @@ from http.client import HTTPConnection, HTTPException
 from math import isfinite
 
 DEFAULT_EMBEDDING_MODEL = "embeddinggemma-2:270m"
+DEFAULT_CHAT_MODEL = "qwen3:0.6b"
 
 
 class OllamaError(RuntimeError):
-    """An Ollama embedding request failed or returned unusable data."""
+    """An Ollama request failed or returned unusable data."""
 
 
 class OllamaClient:
     def __init__(self, model: str = DEFAULT_EMBEDDING_MODEL, *, timeout: float = 30) -> None:
-        """Choose the embedding model available on local Ollama.
+        """Choose a model available on local Ollama.
         Store the timeout for requests to the local service.
         """
         self._model = model
@@ -33,32 +34,58 @@ class OllamaClient:
         if not batch:
             return []
 
-        payload = json.dumps({"model": self._model, "input": batch}).encode("utf-8")
+        reply = self._request("/api/embed", {"input": batch}, "embedding")
+        return _read_embeddings(reply, len(batch))
+
+    def chat(
+        self, messages: Sequence[dict[str, object]], tools: Sequence[dict[str, object]]
+    ) -> dict[str, object]:
+        """Send one Ollama chat turn with the supplied local tool definitions.
+        Return the assistant message including any native tool calls.
+        """
+        reply = self._request(
+            "/api/chat",
+            {"messages": list(messages), "tools": list(tools), "stream": False},
+            "chat",
+        )
+        message = reply.get("message") if isinstance(reply, dict) else None
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            raise OllamaError("Ollama returned no assistant chat message")
+        if not isinstance(message.get("content", ""), str) or not isinstance(
+            message.get("tool_calls", []), list
+        ):
+            raise OllamaError("Ollama returned an invalid assistant chat message")
+        return message
+
+    def _request(self, endpoint: str, payload: dict[str, object], operation: str) -> object:
+        """Send one JSON request directly to Ollama on the loopback interface.
+        Distinguish timeouts, rejected requests and invalid responses.
+        """
+        body = json.dumps({"model": self._model, **payload}).encode("utf-8")
         try:
             with closing(HTTPConnection("127.0.0.1", 11434, timeout=self._timeout)) as connection:
                 connection.request(
                     "POST",
-                    "/api/embed",
-                    body=payload,
+                    endpoint,
+                    body=body,
                     headers={"Content-Type": "application/json", "Accept": "application/json"},
                 )
                 response = connection.getresponse()
                 if not 200 <= response.status < 300:
                     raise OllamaError(
-                        f"Ollama rejected the embedding request for {self._model} "
+                        f"Ollama rejected the {operation} request for {self._model} "
                         f"(HTTP {response.status})"
                     )
                 body = response.read()
         except TimeoutError:
-            raise OllamaError("Ollama embedding request timed out") from None
+            raise OllamaError(f"Ollama {operation} request timed out") from None
         except (OSError, HTTPException):
             raise OllamaError("Could not complete a request to local Ollama") from None
 
         try:
-            reply = json.loads(body)
+            return json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise OllamaError("Ollama returned invalid JSON") from None
-        return _read_embeddings(reply, len(batch))
 
 
 def _read_embeddings(reply: object, expected_count: int) -> list[list[float]]:
