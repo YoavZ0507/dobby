@@ -20,11 +20,14 @@ _DISCOVERY_EXCLUSIONS = (
     "!{*.pyc,*.pyo,*.min.js,*.min.css,*.map}",
 )
 
-_HUNK_HEADER = re.compile(
+_HUNK_RANGES = (
     r"@@ -(?P<old_start>[0-9]+)(?:,(?P<old_count>[0-9]+))? "
-    r"\+[0-9]+(?:,(?P<new_count>[0-9]+))? @@(?:[ \t].*)?"
+    r"\+[0-9]+(?:,(?P<new_count>[0-9]+))?"
 )
+_HUNK_HEADER = re.compile(_HUNK_RANGES + r" @@(?:[ \t].*)?")
+_INCOMPLETE_HUNK_HEADER = re.compile(rf"^({_HUNK_RANGES})(?:[ \t]*@|@@)?[ \t]*$", re.MULTILINE)
 _NO_NEWLINE_MARKER = r"\ No newline at end of file"
+_REREAD_DIFF = "Read the target file again and resubmit a diff against that version."
 
 _UNITTEST_RUNNER = """\
 import io
@@ -66,49 +69,95 @@ def _git_apply(directory: Path, patch: bytes, *options: str) -> bytes:
     return result.stdout
 
 
-def _diff_format_issue(diff: str) -> str | None:
-    """Diagnose recognizable format mistakes after Git rejects a patch.
-    Leave other rejections to Git so its full parser remains authoritative.
+class DiffError(ValueError):
+    """Describe why Dobby rejected a proposed diff.
+    Expose a stable code and a retry instruction to the model.
+    """
+
+    def __init__(self, code: str, message: str, next_action: str, diff_line: int | None = None) -> None:
+        """Keep the readable error and its structured retry details.
+        Store the one-based diff line when it can be identified.
+        """
+        super().__init__(message)
+        self.code = code
+        self.next_action = next_action
+        self.diff_line = diff_line
+
+
+def _diff_format_issue(diff: str, *, strict_hunks: bool = False) -> DiffError | None:
+    """Diagnose common format mistakes with an actionable retry instruction.
+    In strict mode require every hunk line to have a recognized prefix.
     """
     if diff.lstrip().startswith("*** Begin Patch"):
-        return "Line 1: remove the *** Begin Patch wrapper and use a Git unified diff."
+        action = "Remove the *** Begin Patch wrapper and send a Git unified diff."
+        return DiffError("patch_wrapper", "Line 1: remove the *** Begin Patch wrapper.", action, 1)
     if "\n" not in diff.rstrip("\r\n") and "\\n" in diff:
-        return r"Line 1: use actual line breaks in the diff, not literal \n sequences."
+        return DiffError(
+            "escaped_newlines", r"Line 1: use actual line breaks in the diff, not literal \n sequences.",
+            "Resubmit the complete diff with actual line breaks between patch lines.", 1,
+        )
 
-    lines = diff.splitlines()
+    lines = diff.removesuffix("\n").split("\n") if strict_hunks else diff.splitlines()
     if not any(
         old.startswith("--- ") and new.startswith("+++ ")
         for old, new in pairwise(lines)
     ):
-        return "Missing consecutive file headers: use --- a/<path> followed by +++ b/<path>."
+        action = "Use --- a/<path> followed by +++ b/<path>."
+        return DiffError("missing_file_headers", f"Missing consecutive file headers: {action}", action)
 
     hunk_starts = [index for index, line in enumerate(lines) if line.startswith("@@")]
     if not hunk_starts:
-        return "Missing hunk header: use @@ -old_start,old_count +new_start,new_count @@."
+        action = "Supply both line ranges in a header of the form @@ -old_start,old_count +new_start,new_count @@."
+        return DiffError("missing_hunk_header", "Missing hunk header.", action)
     for start, end in zip(hunk_starts, [*hunk_starts[1:], len(lines)], strict=True):
         header = _HUNK_HEADER.fullmatch(lines[start])
         if header is None:
-            return (
-                f"Line {start + 1}: invalid hunk header. "
-                "Use @@ -old_start,old_count +new_start,new_count @@ with real line ranges."
+            action = "Use @@ -old_start,old_count +new_start,new_count @@ with real line ranges."
+            return DiffError(
+                "invalid_hunk_header", f"Line {start + 1}: invalid hunk header. {action}", action, start + 1,
             )
         old_count = new_count = 0
-        for line in lines[start + 1 : end]:
+        for index, line in enumerate(lines[start + 1 : end], start + 2):
             if line == _NO_NEWLINE_MARKER:
                 continue
             if not line.startswith((" ", "-", "+")):
+                if strict_hunks:
+                    action = "Resubmit with actual line breaks and a prefix on every hunk line."
+                    return DiffError("invalid_hunk_line", f"Line {index}: invalid hunk line.", action, index)
                 break
             old_count += int(line[0] != "+")
             new_count += int(line[0] != "-")
         old_range = int(header["old_count"] or 1)
         new_range = int(header["new_count"] or 1)
         if (old_count, new_count) != (old_range, new_range):
-            return (
+            action = "Recount the hunk lines, including context on both sides, and resubmit the complete diff."
+            return DiffError(
+                "hunk_count_mismatch",
                 f"Line {start + 1}: hunk header declares {old_range} old and {new_range} new "
-                f"lines, but the hunk contains {old_count} old and {new_count} new lines. "
-                "Count context lines on both sides and use the entire hunk in the diff."
+                f"lines, but the hunk contains {old_count} old and {new_count} new lines. {action}",
+                action, start + 1,
             )
     return None
+
+
+def _repair_model_diff(diff: str) -> str:
+    """Recover a complete escaped patch or close headers that already contain both ranges.
+    Require an exact hunk structure before treating literal separators as line breaks.
+    """
+    if "\n" in diff or "\r" in diff or not diff.endswith(r"\n"):
+        return _INCOMPLETE_HUNK_HEADER.sub(r"\1 @@", diff)
+
+    lines = diff.removesuffix(r"\n").split(r"\n")
+    if (
+        len(lines) < 4
+        or not lines[0].startswith("--- ")
+        or not lines[1].startswith("+++ ")
+        or not lines[2].startswith("@@ ")
+        or any(line.endswith("\\") for line in lines)
+    ):
+        return diff
+    candidate = _INCOMPLETE_HUNK_HEADER.sub(r"\1 @@", "\n".join(lines) + "\n")
+    return candidate if _diff_format_issue(candidate, strict_hunks=True) is None else diff
 
 
 def _diff_with_old_eof_marker(diff: str, original: bytes) -> bytes | None:
@@ -277,6 +326,7 @@ class Workspace:
         file_versions: Mapping[Path, bytes],
         *,
         on_preview: Callable[[str, str], bool | None] | None = None,
+        repair_model_format: bool = False,
     ) -> bool | None:
         """Validate one textual patch against the exact version the model read.
         Request approval when configured and replace the target only after approval.
@@ -284,12 +334,20 @@ class Workspace:
         target = self.resolve_path(path)
         expected = file_versions.get(target)
         if expected is None:
-            raise ValueError(f"Read {path} before proposing a diff")
+            raise DiffError("unread_file", f"Read {path} before proposing a diff", _REREAD_DIFF)
         if not target.is_file() or target.read_bytes() != expected:
-            raise ValueError(f"File changed since it was read ({path})")
+            raise DiffError("stale_version", f"File changed since it was read ({path})", _REREAD_DIFF)
 
+        if repair_model_format:
+            diff = _repair_model_diff(diff)
         relative = target.relative_to(self._root)
         patch = (diff if diff.endswith("\n") else diff + "\n").encode("utf-8")
+        # Match the model's LF view only when the snapshot uses CRLF consistently.
+        remainder = expected.replace(b"\r\n", b"")
+        preserve_crlf = (
+            b"\r" not in patch and remainder != expected and b"\n" not in remainder and b"\r" not in remainder
+        )
+        base = expected.replace(b"\r\n", b"\n") if preserve_crlf else expected
         with TemporaryDirectory() as directory:
             staging = Path(directory).resolve()
             try:
@@ -297,38 +355,41 @@ class Workspace:
             except ValueError as error:
                 detail = _diff_format_issue(diff)
                 if detail is not None:
-                    raise ValueError(detail) from error
-                raise
+                    raise detail from error
+                raise DiffError("invalid_diff", str(error), "Resubmit a complete Git unified diff.") from error
             fields = stats.removesuffix(b"\0").split(b"\t", 2)
             if (
                 len(fields) != 3
                 or not all(field.isdigit() for field in fields[:2])
                 or fields[2] != os.fsencode(relative.as_posix())
             ):
-                raise ValueError(
-                    "The diff must modify only the requested existing file"
+                raise DiffError(
+                    "wrong_target", "The diff must modify only the requested existing file",
+                    "Use matching file headers for the requested path and include only that file's hunks.",
                 )
 
             staged_file = staging / relative
             staged_file.parent.mkdir(parents=True, exist_ok=True)
-            staged_file.write_bytes(expected)
+            staged_file.write_bytes(base)
             try:
                 _git_apply(staging, patch)
             except ValueError as error:
-                candidate = _diff_with_old_eof_marker(diff, expected)
+                candidate = _diff_with_old_eof_marker(diff, base)
                 if candidate is not None:
                     try:
                         _git_apply(staging, candidate, "--check")
                     except ValueError:
                         pass
                     else:
-                        raise ValueError(
-                            "The original file's last line has no trailing newline. "
-                            f"Add `{_NO_NEWLINE_MARKER}` immediately after its old-side "
-                            "line in the diff and resubmit."
+                        action = f"Add `{_NO_NEWLINE_MARKER}` immediately after its old-side line and resubmit."
+                        raise DiffError(
+                            "missing_eof_marker", f"The original file's last line has no trailing newline. {action}",
+                            action,
                         ) from error
-                raise
+                raise DiffError("patch_does_not_apply", str(error), _REREAD_DIFF) from error
             updated = staged_file.read_bytes()
+            if preserve_crlf:
+                updated = updated.replace(b"\n", b"\r\n")
 
         if on_preview is not None:
             approval = on_preview(path, diff)
@@ -366,7 +427,7 @@ class Workspace:
             replacement.write_bytes(updated)
             replacement.chmod(stat.S_IMODE(target.stat().st_mode))
             if self.resolve_path(path) != target or target.read_bytes() != expected:
-                raise ValueError(f"File changed since it was read ({path})")
+                raise DiffError("stale_version", f"File changed since it was read ({path})", _REREAD_DIFF)
             replacement.replace(target)
         if self._on_change is not None:
             self._on_change(target.relative_to(self._root), expected, updated)
@@ -383,6 +444,7 @@ class Workspace:
         environment = os.environ.copy()
         environment.pop("OPENROUTER_API_KEY", None)
         environment.pop("RESPAN_API_KEY", None)
+        environment.pop("GITHUB_MCP_TOKEN", None)
         return subprocess.run(
             [sys.executable, "-B", "-c", _UNITTEST_RUNNER, f"./{relative_path}"],
             cwd=self._root,

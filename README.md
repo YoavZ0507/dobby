@@ -44,6 +44,31 @@ uv run --env-file .env dobby \
 
 Put the test suite outside the editable workspace and name its entry files `*_suite.py`. To reverse the latest editing run independently of chat, use `uv run dobby undo --workspace /path/to/project`.
 
+## Read a GitHub issue through MCP
+
+Create a [fine-grained GitHub personal access token](https://github.com/settings/personal-access-tokens/new) for the repository, with **Issues** set to **Read-only**. Create `.dobby-mcp.json` inside the local workspace with the GitHub repository name.
+
+```json
+{"repository": "OWNER/REPO"}
+```
+
+From any directory in zsh, set the two paths and load the token without echoing it. The example loads the OpenRouter key from Dobby's existing `.env` file.
+
+```zsh
+DOBBY_REPO="$HOME/Desktop/AI_sys_prog/proj2_ex1"
+DOBBY_WORKSPACE="/absolute/path/to/local/project"
+read -rs 'GITHUB_MCP_TOKEN?GitHub token: '
+printf '\n'
+export GITHUB_MCP_TOKEN
+
+uv run --project "$DOBBY_REPO" --env-file "$DOBBY_REPO/.env" dobby \
+  --model 'nvidia/nemotron-3.5-lightning:free' \
+  --workspace "$DOBBY_WORKSPACE" --mcp-config .dobby-mcp.json --edit-mode diff \
+  'Read GitHub issue #42 and summarize it.'
+```
+
+Use an issue number that exists in the configured repository. Dobby connects to the [hosted GitHub MCP server](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md) and sends issue content to the selected model through OpenRouter. For a fix, ask Dobby to read the issue and propose a local diff for approval.
+
 ## Project layout
 
 | Path | Purpose |

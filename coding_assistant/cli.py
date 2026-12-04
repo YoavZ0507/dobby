@@ -15,6 +15,7 @@ from time import perf_counter
 
 from .code_search import search_code
 from .document_cli import run_docs
+from .github_mcp import GitHubMCP
 from .harness import (
     DEFAULT_MODEL_CALL_LIMIT,
     HarnessRunError,
@@ -351,7 +352,7 @@ class _CodeSession:
                 args = argparse.Namespace(
                     model=settings.model, replay=None, edit_mode="diff", test_suite=settings.suite,
                     prompt=question, max_model_calls=DEFAULT_MODEL_CALL_LIMIT,
-                    debug_diffs=False, show_changes=True,
+                    debug_diffs=False, show_changes=True, mcp_config=None,
                 )
                 print("Dobby: Inspecting the project…", flush=True)
                 changes = RunChanges()
@@ -417,6 +418,10 @@ def main() -> int:
         help="Directory containing the test suite selected for this program.",
     )
     parser.add_argument(
+        "--mcp-config", type=Path, metavar="PATH",
+        help="Workspace JSON file with the GitHub MCP repository.",
+    )
+    parser.add_argument(
         "--test-only",
         action="store_true",
         help="Run the selected test suite in isolation without contacting the model.",
@@ -451,6 +456,8 @@ def main() -> int:
 
     if args.max_model_calls < 1:
         parser.error("--max-model-calls must be a positive integer")
+    if args.mcp_config is not None and (args.test_only or args.replay is not None):
+        parser.error("--mcp-config requires a model run without --replay or --test-only")
 
     if args.test_only:
         if args.test_suite is None:
@@ -548,6 +555,15 @@ def _run_command(
     client = None
     started_at = perf_counter()
     try:
+        active_workspace = Workspace(workspace, on_change=changes.record)
+        github_mcp = (
+            GitHubMCP(
+                active_workspace.resolve_path(args.mcp_config.expanduser()),
+                os.environ.get("GITHUB_MCP_TOKEN", "").strip(),
+            )
+            if args.mcp_config is not None
+            else None
+        )
         replay = ReplayClient(args.replay) if args.replay is not None else None
         if replay is None:
             client = OpenRouterClient(api_key)
@@ -563,9 +579,10 @@ def _run_command(
             if args.test_suite is not None
             else nullcontext()
         )
-        with suite_context as suite:
+        github_context = github_mcp.connected() if github_mcp is not None else nullcontext()
+        with suite_context as suite, github_context:
             result = run_harness(
-                Workspace(workspace, on_change=changes.record),
+                active_workspace,
                 model_id,
                 args.prompt,
                 model_client,
@@ -580,6 +597,7 @@ def _run_command(
                 else None,
                 semantic_search=semantic_search,
                 **({"workflow": workflow} if workflow is not None else {}),
+                **({"github_mcp": github_mcp} if github_mcp is not None else {}),
             )
         if replay is not None and not replay.finished and not result.diff_declined:
             reason = "The harness finished before consuming every replay step"

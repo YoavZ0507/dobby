@@ -383,6 +383,9 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(error_reply.tool_call_id, "malformed")
         error_result = json.loads(error_reply.content)
         self.assertEqual(error_result["path"], "converter.py")
+        self.assertEqual(error_result["code"], "hunk_count_mismatch")
+        self.assertEqual(error_result["diff_line"], 3)
+        self.assertIn("Recount", error_result["next_action"])
         self.assertIn("Line 3: hunk header declares 1 old and 2 new lines", error_result["error"])
         self.assertIn("contains 1 old and 1 new lines", error_result["error"])
         self.assertNotIn("already rejected", error_result["error"])
@@ -504,6 +507,100 @@ class HarnessTests(unittest.TestCase):
         preview.assert_called_once_with(path, diff)
         self.assertTrue(result.diff_applied)
         self.assertEqual(self.workspace.read_file(path), "# converter\n\nvalue = 2\n")
+
+    def test_model_diff_repairs_unambiguous_format_before_approval(self) -> None:
+        """Submit raw and recoverable unified diffs through a scripted model.
+        Check the approved preview, persisted bytes and lack of a model retry.
+        """
+        path = "converter.py"
+        target = self.root / path
+        diff = "--- a/converter.py\n+++ b/converter.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+        for name, ending, proposed, previewed, new_line in (
+            ("CRLF", b"\r\n", diff, diff, b"value = 2"),
+            ("missing closer", b"\n", diff.replace("+1 @@", "+1"), diff, b"value = 2"),
+            ("missing space", b"\n", diff.replace("+1 @@", "+1@@"), diff, b"value = 2"),
+            ("escaped separators", b"\n", diff.replace("\n", r"\n"), diff, b"value = 2"),
+            (
+                "combined repairs", b"\r\n",
+                diff.replace("+1 @@", "+1 @").replace("\n", r"\n"), diff, b"value = 2",
+            ),
+            (
+                "literal escape in code", b"\n", diff.replace("value = 2", r'value = "\n"'),
+                diff.replace("value = 2", r'value = "\n"'), rb'value = "\n"',
+            ),
+        ):
+            with self.subTest(name=name):
+                original = b"value = 1" + ending + b"other = 3" + ending
+                target.write_bytes(original)
+                read = ToolCall("read", "read_file", {"path": path})
+                patch = ToolCall("patch", "propose_diff", {"path": path, "diff": proposed})
+                model = ScriptedModel(
+                    Message("assistant", tool_calls=(read,)),
+                    Message("assistant", tool_calls=(patch,)),
+                    Message("assistant", "Updated the value."),
+                )
+
+                def approve(_path: str, _patch: str, *, expected: bytes = original) -> bool:
+                    """Check the target bytes while the validated patch is previewed.
+                    Approve the patch after confirming it has not modified the target yet.
+                    """
+                    self.assertEqual(target.read_bytes(), expected)
+                    return True
+
+                preview = Mock(side_effect=approve)
+                result = run_harness(
+                    self.workspace, "stub", "Update the value.", model, on_diff_preview=preview,
+                )
+
+                self.assertEqual(len(model.requests), 3)
+                self.assertEqual(
+                    json.loads(model.requests[1][1][-1].content)["content"], "value = 1\nother = 3\n",
+                )
+                self.assertEqual(
+                    json.loads(model.requests[2][1][-1].content), {"path": path, "applied": True},
+                )
+                preview.assert_called_once_with(path, previewed)
+                self.assertTrue(result.diff_applied)
+                self.assertEqual(target.read_bytes(), new_line + ending + b"other = 3" + ending)
+
+    def test_model_diff_rejects_ambiguous_proposals_before_approval(self) -> None:
+        """Submit ambiguous separators, a missing range and mismatched source content.
+        Verify structured retry instructions and an untouched workspace.
+        """
+        path = "converter.py"
+        target = self.root / path
+        target.write_bytes(b"value = 1\n")
+        diff = "--- a/converter.py\n+++ b/converter.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+        proposals = (
+            ("escaped_newlines", diff.replace("value = 2", r'value = "\n"').replace("\n", r"\n"), 1),
+            ("invalid_hunk_header", diff.replace("@@ -1 +1 @@", "@@"), 3),
+            ("patch_does_not_apply", diff.replace("-value = 1", "-value = 9"), None),
+        )
+        read = ToolCall("read", "read_file", {"path": path})
+        model = ScriptedModel(
+            Message("assistant", tool_calls=(read,)),
+            *(
+                Message("assistant", tool_calls=(
+                    ToolCall(code, "propose_diff", {"path": path, "diff": patch}),
+                ))
+                for code, patch, _ in proposals
+            ),
+            Message("assistant", "No edit was applied."),
+        )
+        preview = Mock(return_value=True)
+        result = run_harness(self.workspace, "stub", "Update the value.", model, on_diff_preview=preview)
+
+        for request, (code, _, line) in zip(model.requests[2:], proposals, strict=True):
+            with self.subTest(code=code):
+                tool_reply = request[1][-1]
+                self.assertEqual(tool_reply.tool_call_id, code)
+                error = json.loads(tool_reply.content)
+                self.assertEqual(error["code"], code)
+                self.assertEqual(error.get("diff_line"), line)
+                self.assertTrue(error["next_action"])
+        preview.assert_not_called()
+        self.assertFalse(result.diff_applied)
+        self.assertEqual(target.read_bytes(), b"value = 1\n")
 
     def test_diff_explains_missing_final_newline_before_approval(self) -> None:
         """Read a file without a final newline and retry a rejected diff.
